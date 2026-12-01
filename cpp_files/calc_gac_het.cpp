@@ -30,26 +30,78 @@ using std::setprecision;
 
 
 typedef unsigned int uint;
+typedef unsigned long ulong;
 
 //
 // global constants for this analysis
 //
-const string BP_PREFIX = "Bear_Paw"; // sample ids starting with this are bear paw
-const string MT        = "MT";       // haploid for all
-const string Y         = "Y";        // haploid for males, missing in females
-const string X         = "XIX";      // haploid for males 2.5 Mb and onwards
-const uint   PAR_END   = 2500000;    // end of the pseudoautosomal region on X
+const string BP_PREFIX = "Bear_Paw";       // sample ids starting with this are bear paw
+const string PAULINA_PREFIX  = "Paulina";  // sample ids starting with this are Paulina
+const string BARABARA_PREFIX = "Barabara"; // sample ids starting with this are Barabara
+const string SCAFFOLD_PREFIX = "JACDQ";    // only compute Het on autosomes
+const string MT        = "MT";             // haploid for all, so skip
+const string Y         = "Y";              // haploid for males, missing in females, so skip
+const string X         = "XIX";            // haploid for males 2.5 Mb and onwards
+const uint   PAR_END   = 2500000;          // end of the pseudoautosomal region on X
 
 enum mtType {
     ENA = 0,
     TNP = 1
 };
 
-enum Sex {
-    Male   = 0,
-    Female = 1
+enum SexInfo {
+    ALL    = 0,
+    Male   = 1,
+    Female = 2,
+    NCateg = 3 // number of categories
 };
 
+//
+// populations. A sample can belong to several at once:
+// e.g. a Paulina fish is in ENA_all and Paulina
+//
+enum Pop {
+    ENA_ALL   = 0, // every fish carrying the ENA mitotype
+    TNP_ALL   = 1, // every fish carrying the TNP mitotype
+    OTHER_ENA = 2, // ENA mitotype, not Paulina / Barabara / Bear Paw
+    OTHER_TNP = 3, // TNP mitotype, not Paulina / Barabara / Bear Paw
+    BEAR_PAW  = 4,
+    PAULINA   = 5,
+    BARABARA  = 6,
+};
+
+//
+// per-site genotype state of a sample
+//
+enum SiteState {
+    NOT_USED = 0, // missing, haploid call, or male past the XIX PAR
+    HOM      = 1,
+    HET      = 2
+};
+
+//
+// the different categories a position can fall into
+//
+enum SiteType {
+    GENOME              = 0,
+    PC_EXON             = 1, // exon of any protein-coding gene
+    PC_GENIC            = 2, // gene body of any protein-coding gene
+    NON_MitoCarta_EXON  = 3, // exon of a protein-coding gene not part of MitoCarta
+    NON_MitoCarta_GENIC = 4, // gene body of a protein-coding gene not part of MitoCarta
+    MitoCarta_EXON      = 5, // exon of a gene-set gene
+    MitoCarta_GENIC     = 6, // gene body of a gene-set gene
+    NTypes              = 7
+};
+
+//
+// create a similar struct as above,
+// but design it to genes
+//
+enum GeneSiteType {
+    EXON   = 0,
+    BODY   = 1, // exon + intron
+    NTypes = 2
+};
 struct Exon {
     uint start;
     uint end;
@@ -60,10 +112,61 @@ struct Attribute {
     string val;
 };
 
+struct PopTally {
+    double he_sum = 0.0; // sum of per-site He
+    ulong  sites  = 0;   // sites with at least 2 called alleles
+};
+
+struct PopTally {
+    double he_sum = 0.0; // sum of per-site He
+    ulong  sites  = 0;   // sites with at least 2 called alleles
+};
+
+class Sample {
+private:
+    mtType  _mtype;
+    SexInfo _sex;
+    bool    _in_vcf = false;
+public:
+    string       id;
+    vector<uint> pops;
+    ulong        het[SiteType::NTypes]    = {0};
+    ulong        called[SiteType::NTypes] = {0};
+
+    Sample(string &id, mtType m, SexInfo s){
+        this->id     = id;
+        this->_mtype = m;
+        this->_sex   = s;
+    }
+
+    ~Sample(){
+        delete[] this->het;
+        delete[] this->called;
+        this->pops.clear();
+    }
+
+    mtType mtType(void) const {
+        return this->_mtype;
+    }
+
+    SexInfo SexInfo(void) const {
+        return this->_sex;
+    }
+
+    void mark_present(void){
+        this->_in_vcf = true;
+    }
+
+    bool in_vcf(void) const {
+        return this->_in_vcf;
+    }
+};
 
 class Gene {
 private:
-    bool _coding = false;
+    bool _coding       = false;
+    bool _mitocarta    = false;
+    uint _exonic_bases = 0;
 
 public:
     string       id;
@@ -97,9 +200,13 @@ public:
         // de-duplicate & merge overlapping exons
         //
 
-        // handles empty and single exon cases
-        if (this->exons.size() <= 1){
+        // handles empty
+        if (this->exons.empty()){
             return;
+        }
+        else if (this->exons.size() == 1){
+            // no need to loop
+            this->_exonic_bases = this->exons[0].end - this->exons[0].start + 1;
         }
 
         vector<Exon> resolved;
@@ -119,7 +226,8 @@ public:
             }
         );
 
-        resolved.push_back(exons.front());
+        this->_exonic_bases = this->exons[0].end - this->exons[0].start + 1;
+        resolved.push_back(this->exons.front());
         int i = 1;
 
         while (i < count){
@@ -133,6 +241,7 @@ public:
                 }
             }
             else {
+                this->_exonic_bases = next.end - next.start + 1;
                 resolved.push_back(next);
             }
             i++;
@@ -156,21 +265,26 @@ public:
         return false;
     }
 
+    uint exonic_length(void) const {
+        return this->_exonic_bases;
+    }
+
     void set_as_coding(void){
         this->_coding = true;
+    }
+
+    void tag(void){
+        this->_mitocarta = true;
+    }
+
+    bool is_mitocarta(void){
+        return this->_mitocarta;
     }
 
     bool is_coding(void) const {
         return this->_coding;
     }
  
-};
-
-struct Sample {
-    string         sample;
-    vector<string> pops;
-    uint           tot; // total sites
-    uint           het; // hetero sites
 };
 
 bool
@@ -300,12 +414,20 @@ parse_tabular(string &line, vector<string> &parts){
     return 0;
 }
 
+bool
+starts_with(const string &str, const string &prefix){
+    if (prefix.size() > str.size()){
+        return false;
+    }
+    return str.compare(0, prefix.size(), prefix) == 0;
+}
+
 int
-parse_popmap(const string &pop_file, unordered_map<string, Sample*> &pop_map, vector<string> &pops){
+parse_popmap(const string &pop_file, vector<Sample*> samples, unordered_map<string, uint> &sample_index){
 
     //
-    // read in the tsv file that contains the population map
-    //
+    // read in the tsv file that contains the population map that includes
+    // mtType and Sex info
     //
 
     ifstream fh(pop_file);
@@ -315,10 +437,8 @@ parse_popmap(const string &pop_file, unordered_map<string, Sample*> &pop_map, ve
         exit(EXIT_FAILURE);
     }
 
-    string line, sample, pop;
+    string line, sample_id, pop;
     vector<string> parts;
-    uint males = 0, females = 0;
-    bool bear_paw;
     char sex;
 
     while (getline(fh, line)){
@@ -340,47 +460,64 @@ parse_popmap(const string &pop_file, unordered_map<string, Sample*> &pop_map, ve
 
             exit(EXIT_FAILURE);
         }
-        sample = parts[0];
-        pop    = parts[1];
-        sex    = parts[2][0];
+        sample_id = parts[0];
+        pop       = parts[1];
+        sex       = parts[2][0];
 
         if (sex != 'M' && sex != 'F'){
             cerr << "Error: Found an invalid Sex entry. Expected M or F in column 3 in pop map."
                  << " Offending line:\n" << line;
             exit(EXIT_FAILURE);
         }
-        bear_paw = sample.compare(0, BP_PREFIX.size(), BP_PREFIX) == 0;
-        mtType m = pop == "ENA" ? mtType::ENA : mtType::TNP;
-        Sex    s = sex == 'M' ? Sex::Male : Sex::Female;
-        pop_map[sample] = new Sample{m, s, bear_paw};
 
-        if (find(pops.begin(), pops.end(), pop) == pops.end()){
-            pops.push_back(pop);
-        }
-        if (sex == 'M'){
-            males++;
+        mtType  m = pop == "ENA" ? mtType::ENA : mtType::TNP;
+        SexInfo s = sex == 'M' ? SexInfo::Male : SexInfo::Female;
+        Sample *sample = new Sample(sample_id, m, s);
+        
+        //
+        // now determine the populations that will be assigned to this sample
+        //
+
+        bool bear_paw  = starts_with(sample_id, BP_PREFIX);
+        bool paulina   = starts_with(sample_id, PAULINA_PREFIX);
+        bool barabara  = starts_with(sample_id, BARABARA_PREFIX);
+        bool not_other = (bear_paw || paulina || not_other);
+
+        if (sample->mtType() == mtType::ENA){
+            sample->pops.push_back(Pop::ENA_ALL);
+            if (not_other == false){
+                sample->pops.push_back(Pop::OTHER_ENA);
+            }
         }
         else {
-            females++;
+            sample->pops.push_back(Pop::TNP_ALL);
+            if (not_other == false){
+                sample->pops.push_back(Pop::OTHER_TNP);
+            }
         }
+        if (bear_paw){
+            sample->pops.push_back(Pop::BEAR_PAW);
+        }
+        else if (paulina){
+            sample->pops.push_back(Pop::PAULINA);
+        }
+        else if (barabara){
+            sample->pops.push_back(Pop::BARABARA);
+        }
+        sample_index[sample_id] = samples.size();
+        samples.push_back(sample);        
+
+        
     }
 
     fh.close();
 
-    if (pop_map.empty()){
+    if (samples.empty()){
         cerr << "No samples were found in the population map\n";
         exit(EXIT_FAILURE);
     }
-    if (pops.size() != 2){
-        cerr << "Error: Expected exactly 2 populations in the pop map. Found " << pops.size() << '\n';
-        exit(EXIT_FAILURE);
-    }
 
-    cerr << "Loaded " << pop_map.size() << " samples across " << pops.size() << " populations\n";
-    cerr << males << " were found to be males while the remaining (" << females << ") were found to be female.\n";
-
-    // ensure ENA comes before TNP
-    sort(pops.begin(), pops.end());
+    cerr << "Loaded " << samples.size() << " samples from " << pop_file << '\n';
 
     return 0;
 
@@ -438,10 +575,9 @@ parse_attributes(string &attributes, vector<Attribute> &atrbVec){
 
 int
 parse_annotation(const string &ann, unordered_map<string, vector<Gene*>> &genome,
-                 const bool only_targets, unordered_set<string> &target_genes){
+                 unordered_set<string> &target_genes){
     //
-    // collect genes in this specific file and optionally only
-    // those in the targets container
+    // collect all protien-coding genes and tag the mitocarta genes
     //
 
     bool gzipped = is_compressed(ann);
@@ -467,25 +603,13 @@ parse_annotation(const string &ann, unordered_map<string, vector<Gene*>> &genome
     vector<Attribute> atrbVec;
     Gene *g;
     string line, chrom, gene_id, gene_name;
-    uint start, end;
-    bool eof = false;
+    uint start, end, tagged = 0;
 
-    while (true){
-        if (gzipped){
-            line = get_gzline(gz_fh, eof);
-            if (eof){
-                break; // end of parsing
-            } 
-        }
-        else {
-            if (!getline(txt_fh, line)){
-                break; // end of parsing
-            }
+    while (read_line(gzipped, gz_fh, txt_fh, line)){
+        if (line.empty() || line[0] == '#' || line[0] == '\n'){
+            continue;
         }
 
-        if (line.empty() || line[0] == '#'){
-            continue; // skip comment & empty lines
-        }
         parse_tabular(line, parts);
         if (parts.size() < 9){
             cerr << "Malformed line in " << ann << '\n' << line;
@@ -515,14 +639,15 @@ parse_annotation(const string &ann, unordered_map<string, vector<Gene*>> &genome
                 cerr << "Unable to get gene_id for the following record:\n" << line;
                 exit(1);
             }
-            else if (only_targets && target_genes.count(gene_id) == 0){
-                continue; // skip this
-            }
             chrom = parts[0];
             start = (uint)stoi(parts[3]);
             end   = (uint)stoi(parts[4]);
             if (parts[2] == "gene"){
                 g = new Gene(gene_id, gene_name, start, end);
+                if (target_genes.count(gene_id) > 0){
+                    g->tag();
+                    tagged++;
+                }
                 gene_map[chrom][gene_id] = g;
             }
             else if (gene_map[chrom].find(gene_id) != gene_map[chrom].end()) {
@@ -548,9 +673,14 @@ parse_annotation(const string &ann, unordered_map<string, vector<Gene*>> &genome
         cerr << "No genes were found in " << ann << '\n';
         exit(1);
     }
+    else if (tagged != target_genes.size()){
+        cerr << "Error: Not every gene_id in the gene list was found in the annotation\n";
+        exit(EXIT_FAILURE);
+    }
+    cerr << "Found all target mitocarta genes\n";
 
     // move the genes into the genome map
-    uint total = 0;
+    uint total = 0, unplaced = 0;
     for (auto itr = gene_map.begin(); itr != gene_map.end(); itr++){
         chrom                               = itr->first;
         unordered_map<string, Gene*> &genes = itr->second;
@@ -565,6 +695,10 @@ parse_annotation(const string &ann, unordered_map<string, vector<Gene*>> &genome
             jtr->second->resolve_exons(); // collapse & merge exons
             chrom_genes.push_back(jtr->second);
             total++;
+
+            if (starts_with(chrom, SCAFFOLD_PREFIX) && jtr->second->is_mitocarta()){
+                unplaced++;
+            }
         }
 
         // now sort for downstream binary search
@@ -579,20 +713,18 @@ parse_annotation(const string &ann, unordered_map<string, vector<Gene*>> &genome
     }
 
     cerr << "Loaded " << total << " genes\n";
+    if (unplaced > 0){
+        cerr << "Warning: " << unplaced << " mitocarta genes are on unplaced contigs\n";
+    }
     return 0;
 }
 
 int
-load_target_genes(const string &genes_file, const bool only_targets,
-                  unordered_set<string> &targets){
+load_target_genes(const string &genes_file, unordered_set<string> &targets){
 
     //
     // helper function to create a container holding the gene_ids of the Mitocarta orthologs
     //
-
-    if (only_targets == false){
-        return 1; // we are not using this feature
-    }
 
     std::ifstream fh(genes_file);
 
@@ -608,6 +740,11 @@ load_target_genes(const string &genes_file, const bool only_targets,
     }
 
     fh.close();
+
+    if (targets.empty()){
+        cerr << "Error: No gene_ids were found in " << genes_file << '\n';
+        exit(EXIT_FAILURE);
+    }
 
     cerr << "Loaded " << targets.size() << " target genes\n";
 
@@ -850,14 +987,29 @@ parse_vcf(const string &vcf, const bool only_genic,
 
 void
 help(){
-    cerr << "Usage: ./vcf_calc_sample_het -v vcf_file -a ann.gtf [optional] -g gene_list.txt [optional]\n";
+    cerr << "Usage: ./calc_gac_het -v sites.vcf.gz -a ann.gtf.gz -s pop_map.tsv -g mitocarta_genes.txt [options]\n"
+         << "\n"
+         << "Required:\n"
+         << "  -v  all-sites VCF (invariant + biallelic SNP records), prefiltered, optionally gzipped\n"
+         << "  -a  GTF annotation with gene & exon records\n"
+         << "  -p  population map: [sample][ENA|TNP][M|F], tab-delimited\n"
+         << "  -m  mitocarta gene_ids, one per line\n"
+         << "\n"
+         << "Optional:\n"
+         << "  -o  output prefix [default: gac_het]\n"
+         << "  -h  this message\n"
+         << "\n"
+         << "Outputs:\n"
+         << "  <prefix>.samples.tsv  per-sample observed heterozygosity per region class\n"
+         << "  <prefix>.pops.tsv     per-population (all / F / M) mean He per region class\n"
+         << "  <prefix>.genes.tsv    per-gene per-sample counts & per-population He\n";
     exit(1);
 }
 
+
 int main(int argc, char *argv[]){
 
-    string vcf, ann, target, arg;
-    unordered_map<string, vector<Gene*>> genome;
+    string vcf, ann, gene_file, arg, pop_file, prefix = "gac_het";
     
     // expect at least a single argument
     if (argc < 2){
@@ -866,51 +1018,64 @@ int main(int argc, char *argv[]){
 
     for (int i = 1; i < argc; i++){
         arg = argv[i];
-        if (arg == "-v" && i + 1 < argc){
-            vcf = argv[i + 1];
-        }
-        else if (arg == "-a" && i + 1 < argc){
-            ann = argv[i + 1];
-        }
-        else if (arg == "-t" && i + 1 < argc){
-            target = argv[i + 1];
-        }
-        else if (arg == "-h"){
+        if (arg == "-h"){
             help();
         }
+        if (i + 1 > argc){
+            cerr << "Error: " << arg << " is missing a value or is unknown\n";
+        }
+
+        if (arg == "-v"){
+            vcf = argv[++i];
+        }
+        else if (arg == "-a"){
+            ann = argv[++i];
+        }
+        else if (arg == "-m"){
+            gene_file = argv[++i];
+        }
+        else if (arg == "-o"){
+            prefix = argv[++i];
+        }
+        else if (arg == "-p"){
+            pop_file = argv[++i];
+        }
     }
-    if (vcf.empty()){
+    
+    if (vcf.empty() || ann.empty() || pop_file.empty() || gene_file.empty()){
+        cerr << "Error: -v, -a, -s and -m are all required\n";
         help();
     }
 
-    if (!file_exists(vcf)){
-        cerr << "Unable to find " << vcf << '\n';
-        exit(1);
-    }
+    // ensure the necessary input files exist
+    const string inputs[4] = {vcf, ann, pop_file, gene_file};
 
-    //
-    // check if we will use an annotation file
-    // to only look at exonic regions for
-    // protein coding genes
-    //
-    bool use_ann = !ann.empty();
-    if (use_ann){
-        if (!file_exists(ann)){
-            cerr << "Unable to find " << ann << '\n';
+    for (uint i = 0; i < 4; i++){
+        if (!file_exists(inputs[i])){
+            cerr << "Unable to find " << inputs[i] << '\n';
             exit(1);
-        }
-
-        bool only_targets = !target.empty();
-        // only use a subset of genes based on their gene_ids
-        if (only_targets){
-            if (!file_exists(target)){
-                cerr << "Unable to find " << target << '\n';
-            }
-        }
-        unordered_set<string> target_genes;
-        load_target_genes(target, only_targets, target_genes);
-        parse_annotation(ann, genome, only_targets, target_genes);
+        } 
     }
+
+    //
+    // get the samples
+    //
+    vector<Sample*> samples;
+    unordered_map<string, uint> sample_index;
+    parse_popmap(pop_file, samples, sample_index);
+
+    //
+    // load the mitocarta genes
+    //
+    unordered_set<string> target_genes;
+    load_target_genes(gene_file, target_genes);
+
+    //
+    // load all the gene objects
+    //
+    unordered_map<string, vector<Gene*>> genome;
+    parse_annotation(ann, genome, target_genes);
+
     
     // parse the vcf file
     parse_vcf(vcf, use_ann, genome);
