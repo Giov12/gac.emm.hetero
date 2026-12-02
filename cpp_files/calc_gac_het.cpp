@@ -68,6 +68,7 @@ enum Pop {
     BEAR_PAW  = 4,
     PAULINA   = 5,
     BARABARA  = 6,
+    NPops     = 7
 };
 
 //
@@ -175,6 +176,17 @@ public:
     uint         end;
     vector<Exon> exons;
 
+    //
+    // each gene will hold counters for each sample
+    //
+    vector<ulong> het;
+    vector<ulong> called;
+
+    //
+    // per population Het tallies
+    //
+    vector<PopTally> pop_tally;
+
     Gene (string id_, string name, uint start, uint end){
         this->id    = id_;
         this->name  = name;
@@ -265,6 +277,12 @@ public:
         return false;
     }
 
+    void init_counters(const uint nsamples){
+        this->het.assign(nsamples * GeneSiteType::NTypes, 0);
+        this->called.assign(nsamples * GeneSiteType::NTypes, 0);
+        this->pop_tally.assign(GeneSiteType::NTypes * Pop::NPops * SexInfo::NCateg, PopTally());
+    }
+
     uint exonic_length(void) const {
         return this->_exonic_bases;
     }
@@ -285,6 +303,11 @@ public:
         return this->_coding;
     }
  
+};
+
+struct Chrom {
+    vector<Gene*> genes;
+    vector<uint> ends;
 };
 
 bool
@@ -506,8 +529,6 @@ parse_popmap(const string &pop_file, vector<Sample*> samples, unordered_map<stri
         }
         sample_index[sample_id] = samples.size();
         samples.push_back(sample);        
-
-        
     }
 
     fh.close();
@@ -574,8 +595,8 @@ parse_attributes(string &attributes, vector<Attribute> &atrbVec){
 }
 
 int
-parse_annotation(const string &ann, unordered_map<string, vector<Gene*>> &genome,
-                 unordered_set<string> &target_genes){
+parse_annotation(const string &ann, unordered_map<string, Chrom> &genome,
+                 unordered_set<string> &target_genes, const uint nsamples){
     //
     // collect all protien-coding genes and tag the mitocarta genes
     //
@@ -684,7 +705,7 @@ parse_annotation(const string &ann, unordered_map<string, vector<Gene*>> &genome
     for (auto itr = gene_map.begin(); itr != gene_map.end(); itr++){
         chrom                               = itr->first;
         unordered_map<string, Gene*> &genes = itr->second;
-        vector<Gene*> &chrom_genes          = genome[chrom];
+        vector<Gene*> &chrom_genes          = genome[chrom].genes;
 
         chrom_genes.reserve(genes.size()); // reserve enough space
         for (auto jtr = genes.begin(); jtr != genes.end(); jtr++){
@@ -693,6 +714,7 @@ parse_annotation(const string &ann, unordered_map<string, vector<Gene*>> &genome
                 continue; // skip non-coding genes
             }
             jtr->second->resolve_exons(); // collapse & merge exons
+            jtr->second->init_counters(nsamples);
             chrom_genes.push_back(jtr->second);
             total++;
 
@@ -708,8 +730,18 @@ parse_annotation(const string &ann, unordered_map<string, vector<Gene*>> &genome
                     return geneA->end < geneB->end;
                 }
                 return geneA->start < geneB->start;
-            }  
+            }
         );
+
+        // precompute the gene ends for binary search
+        uint furthest = 0;
+        vector<uint> &ends = genome[chrom].ends;
+        ends.resize(genes.size());
+
+        for (uint n = 0; n < genes.size(); n++){
+            furthest = furthest >= chrom_genes[n]->end ? furthest : chrom_genes[n]->end;
+            ends[n]  = furthest;
+        }
     }
 
     cerr << "Loaded " << total << " genes\n";
@@ -780,25 +812,30 @@ is_hetero(string &geno){
     return a1 == a2 ? 0 : 1;
 }
 
-bool
-is_exonic(const uint pos, vector<Gene*>*genes, vector<uint> &gene_ends){
+int
+find_genes(const uint pos, const Chrom &chrom, vector<Gene*> &hits, vector<bool> &exonic){
     //
-    // helper function to determine
-    // whether this site lands on a single exon
+    // collect every gene that has an overlap with pos &
+    // whether pos is exonic in that gene
     //
 
-    if (genes->empty()){
-        return false; // no genes to search through
+    hits.clear();
+    exonic.clear();
+
+    if (chrom.genes.empty()){
+        return ;
     }
 
-    const uint ngenes = genes->size();
+    const uint ngenes = chrom.genes.size();
 
-    // binary search for a hit
-    uint left = 0, mid, right = ngenes;
-
+    //
+    // first gene whose running-max end reaches pos: every gene
+    // before it ends before pos
+    //
+    uint left = 0, right = ngenes, mid;
     while (left < right){
         mid = left + (right - left) / 2;
-        if (gene_ends[mid] >= pos){
+        if (chrom.ends[mid] >= pos){
             right = mid;
         }
         else {
@@ -806,29 +843,20 @@ is_exonic(const uint pos, vector<Gene*>*genes, vector<uint> &gene_ends){
         }
     }
 
-    Gene *gene;
-    bool found = false; // did we find a candidate
-    if (left < ngenes){
-        gene  = (*genes)[left];
-        found = gene->start <= pos;
-    }
-
-    if (found){
-        while (left < ngenes){
-            gene = (*genes)[left];
-            if (gene->start <= pos && pos <= gene->end){
-                if (gene->is_exonic(pos)){
-                    return true; // lands in an exon
-                }
-            }
-            else if (pos < gene->start){
-                break; // position is before the gene begins
-            }
-            left++;
+    // genes are sorted by start, so stop once one starts past pos
+    while (left < ngenes){
+        Gene *gene = chrom.genes[left];
+        if (gene->start > pos){
+            break;
         }
+        if (pos <= gene->end){
+            hits.push_back(gene);
+            exonic.push_back(gene->is_exonic(pos));
+        }
+        left++;
     }
 
-    return false; // never hit true
+    return 0;
 }
 
 int
@@ -1073,8 +1101,9 @@ int main(int argc, char *argv[]){
     //
     // load all the gene objects
     //
-    unordered_map<string, vector<Gene*>> genome;
-    parse_annotation(ann, genome, target_genes);
+    unordered_map<string, Chrom> genome;
+    const uint nsamples = samples.size();
+    parse_annotation(ann, genome, target_genes, nsamples);
 
     
     // parse the vcf file
