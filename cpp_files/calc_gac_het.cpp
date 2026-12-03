@@ -35,14 +35,14 @@ typedef unsigned long ulong;
 //
 // global constants for this analysis
 //
-const string BP_PREFIX = "Bear_Paw";       // sample ids starting with this are bear paw
+const string BP_PREFIX       = "Bear_Paw"; // sample ids starting with this are bear paw
 const string PAULINA_PREFIX  = "Paulina";  // sample ids starting with this are Paulina
 const string BARABARA_PREFIX = "Barabara"; // sample ids starting with this are Barabara
 const string SCAFFOLD_PREFIX = "JACDQ";    // only compute Het on autosomes
-const string MT        = "MT";             // haploid for all, so skip
-const string Y         = "Y";              // haploid for males, missing in females, so skip
-const string X         = "XIX";            // haploid for males 2.5 Mb and onwards
-const uint   PAR_END   = 2500000;          // end of the pseudoautosomal region on X
+const string MT              = "MT";       // haploid for all, so skip
+const string Y               = "Y";        // haploid for males, missing in females, so skip
+const string X               = "XIX";      // haploid for males 2.5 Mb and onwards
+const uint   PAR_END         = 2500000;    // end of the pseudoautosomal region on X
 
 // for logging and writing
 const string REGION_LABELS[7] = {
@@ -1681,7 +1681,7 @@ help(){
          << "\n"
          << "Outputs:\n"
          << "  <prefix>.samples.tsv  per-sample observed heterozygosity per region class\n"
-         << "  <prefix>.pops.tsv     per-population (all / F / M) mean He per region class\n"
+         << "  <prefix>.pops.tsv     per-population (all / M / F) mean He per region class\n"
          << "  <prefix>.genes.tsv    per-gene per-sample counts & per-population He\n";
     exit(1);
 }
