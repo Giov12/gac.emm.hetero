@@ -22,12 +22,12 @@ using std::sort;
 using std::unordered_map;
 using std::unordered_set;
 using std::setprecision;
+using std::make_move_iterator;
 
 //
-// Some custom code tailored towards performing the HKA test
-// across all protein-coding genes for different categorizations of individuals: TNP, ENA, Bear Paw, Paulina, etc..
-//
-
+// Per-gene HKA test (Hudson, Kreitman & Aguade 1987) for each of the three
+// stickleback populations (Paulina, Barabara, Bear Paw), each tested individually
+// against the same outgroup species
 //
 // the methods that are actually performing the calculation (i.e, the HKA test)
 // are provided by the libsequence tool
@@ -56,6 +56,13 @@ enum Sex {
     Female = 1
 };
 
+enum Pop {
+    PAULINA  = 0,
+    BARABARA = 1,
+    BEAR_PAW = 2,
+    NPOPS    = 3
+};
+
 struct Exon {
     uint start;
     uint end;
@@ -66,11 +73,39 @@ struct Attribute {
     string val;
 };
 
+// HKA output for 1 candidate gene per population
+struct Result {
+  bool   tested = false;
+  string status = "not_tested";  
+  double E_S    = 0.0;
+  double E_D    = 0.0;
+  double ratio  = 0.0; // S / E_S
+  double X2     = 0.0;
+  double p      = 1.0;
+  double q      = 1.0;
+  bool pop_specific = false;
+
+};
+
+// singleton struct for logging some of the parsing stats
+struct VcfStats {
+    uint  records           = 0;
+    uint  no_gene_chrom     = 0; // chromosome without tested genes (incl. XIX, Y, MT)
+    uint  outside           = 0; // not in any gene region
+    uint  filtered          = 0; // FILTER not PASS / '.'
+    uint  not_snp           = 0; // indel, '*', N or other non-SNP allele
+    uint  og_missing        = 0; // outgroup not called
+    uint  og_varies         = 0; // outgroup heterozygous or samples disagree
+    uint  haploid_calls     = 0; // single-allele GTs, treated as missing
+    uint  low_n[Pop::NPOPS] = {0, 0, 0};
+    uint  used[Pop::NPOPS]  = {0, 0, 0};
+};
 
 class Sample {
 private:
     Sex  _sex;
     bool _ogrp; // outgroup
+    bool _in_vcf = false;
 public:
     string id;
     string pop;
@@ -88,16 +123,75 @@ public:
         return this->_sex;
     }
 
+    void mark_present(void){
+        this->_in_vcf = true;
+    }
+
+    bool in_vcf(void) const {
+        return this->_in_vcf;
+    }
+
     bool is_outgroup(void){
         return this->_ogrp;
     }
+
+    
 };
 
 class Gene {
 private:
     bool _coding       = false;
     bool _mitocarta    = false;
-    uint _exonic_bases = 0;
+    uint _length       = 0;
+    vector<Exon> _exons;
+
+    void _resolve_exons(void){
+        //
+        // de-duplicate & merge overlapping exons
+        //
+
+        // handles empty
+        if (this->_exons.empty()){
+            return;
+        }
+
+        vector<Exon> _resolved;
+
+        const int _count = this->_exons.size();
+        _resolved.reserve(_count);
+
+        //
+        // sort to then just go exon by exon
+        //
+        sort(this->_exons.begin(), this->_exons.end(), []
+            (const Exon &exon1, const Exon &exon2){
+                if (exon1.start == exon2.start){
+                    return exon1.end < exon2.end;
+                }
+                return exon1.start < exon2.start;
+            }
+        );
+
+        _resolved.push_back(this->_exons.front());
+        int i = 1;
+
+        while (i < _count){
+            Exon &prev = _resolved.back();
+            Exon &next = this->_exons[i];
+
+            // is there overlap?
+            if (next.start <= prev.end){
+                if (next.end > prev.end){ // merge if true
+                    prev.end = next.end;
+                }
+            }
+            else {
+                _resolved.push_back(next);
+            }
+            i++;
+        }
+        this->_exons = _resolved;
+    }
 
 public:
     string       id;
@@ -105,13 +199,7 @@ public:
     string       chrom;
     uint         start;
     uint         end;
-    vector<Exon> exons;
-
-    //
-    // each gene will hold counters for each sample
-    //
-    vector<ulong> het;
-    vector<ulong> called;
+    vector<Exon> regions;
 
     Gene (string id_, string name, string chrom, uint start, uint end){
         this->id    = id_;
@@ -122,7 +210,8 @@ public:
     };
 
     ~Gene(){
-        this->exons.clear();
+        this->_exons.clear();
+        this->regions.clear();
     }
 
     void add_exon(Exon exon){
@@ -132,85 +221,49 @@ public:
         // the exons at the end
         //
 
-        this->exons.push_back(exon);
+        this->_exons.push_back(exon);
     }
 
-    void resolve_exons(void){
+    void resolve_regions(const bool include_introns){
         //
-        // de-duplicate & merge overlapping exons
+        // with introns, the region is the entire gene (exonic + intronic sites)
+        // otherwise it is the merged exons
         //
+        this->_resolve_exons();
 
-        // handles empty
-        if (this->exons.empty()){
-            return;
+        if (include_introns){
+            this->regions.push_back({this->start, this->end});
+            this->_exons.clear();
         }
-        else if (this->exons.size() == 1){
-            // no need to loop
-            this->_exonic_bases = this->exons[0].end - this->exons[0].start + 1;
-            return;
+        else {
+            this->regions.insert(regions.end(), make_move_iterator(this->_exons.begin()), 
+                                                make_move_iterator(this->_exons.end()));
         }
 
-        vector<Exon> resolved;
-
-        const int count = this->exons.size();
-        resolved.reserve(count);
-
-        //
-        // sort to then just go exon by exon
-        //
-        sort(this->exons.begin(), this->exons.end(), []
-            (const Exon &exon1, const Exon &exon2){
-                if (exon1.start == exon2.start){
-                    return exon1.end < exon2.end;
-                }
-                return exon1.start < exon2.start;
-            }
-        );
-
-        resolved.push_back(this->exons.front());
-        int i = 1;
-
-        while (i < count){
-            Exon &prev = resolved.back();
-            Exon &next = this->exons[i];
-
-            // is there overlap?
-            if (next.start <= prev.end){
-                if (next.end > prev.end){ // merge if true
-                    prev.end = next.end;
-                }
-            }
-            else {
-                resolved.push_back(next);
-            }
-            i++;
-        }
-        this->exons = resolved;
-
-        // now calculate the exonic length
-        for (uint i = 0; i < this->exons.size(); i++){
-            this->_exonic_bases += this->exons[i].end - this->exons[i].start + 1;
+        for (uint i = 0; i < this->regions.size(); i++){
+            this->_length += this->regions[i].end - this->regions[i].start + 1;
         }
     }
 
-    bool is_exonic(uint pos){
+    bool in_region(uint pos) const {
         //
-        // exons are ordered,
-        // so just see if there is an overlap
+        // regions are sorted & do not overlap,
+        // so stop once one starts past pos
         //
-
-        for (uint i = 0; i < this->exons.size(); i++){
-            const Exon &e = this->exons[i];
-            if (e.start <= pos && pos <= e.end){
+        for (uint i = 0; i < this->regions.size(); i++){
+            const Exon &r = this->regions[i];
+            if (r.start > pos){
+                return false;
+            }
+            if (pos <= r.end){
                 return true;
             }
         }
-        // no overlap
         return false;
     }
 
-    uint exonic_length(void) const {
-        return this->_exonic_bases;
+    uint length(void) const {
+        return this->_length;
     }
 
     void set_as_coding(void){
@@ -402,6 +455,7 @@ parse_popmap(const string &pop_file, vector<Sample*> &samples, unordered_map<str
 
     string line, sample_id, pop;
     vector<string> parts;
+    uint ogs = 0;
     char sex;
 
     while (getline(fh, line)){
@@ -436,10 +490,11 @@ parse_popmap(const string &pop_file, vector<Sample*> &samples, unordered_map<str
         bool bear_paw  = starts_with(sample_id, BP_PREFIX);
         bool paulina   = starts_with(sample_id, PAULINA_PREFIX);
         bool barabara  = starts_with(sample_id, BARABARA_PREFIX);
-        bool outgroup  = (bear_paw || paulina || barabara);
+        bool outgroup  = (bear_paw || paulina || barabara) == false;
+        ogs           += outgroup ? 1 : 0; 
 
         Sex s = sex == 'M' ? Sex::Male : Sex::Female;
-        Sample *sample = new Sample(sample_id, s, pop, !outgroup);
+        Sample *sample = new Sample(sample_id, s, pop, outgroup);
         
         samples.push_back(sample);        
     }
@@ -448,6 +503,10 @@ parse_popmap(const string &pop_file, vector<Sample*> &samples, unordered_map<str
 
     if (samples.empty()){
         cerr << "No samples were found in the population map\n";
+        exit(EXIT_FAILURE);
+    }
+    if (ogs != 1){
+        cerr << "Error: Expected only 1 outgroup. Found " << ogs << '\n';
         exit(EXIT_FAILURE);
     }
 
@@ -521,7 +580,7 @@ in_par(const Gene *gene){
 int
 parse_annotation(const string &ann, unordered_map<string, Chrom> &genome,
                  unordered_set<string> &target_genes, 
-                 vector<string> &chrom_order){
+                 vector<string> &chrom_order, const bool include_introns){
     //
     // collect all protien-coding genes and tag the mitocarta genes
     //
@@ -648,7 +707,7 @@ parse_annotation(const string &ann, unordered_map<string, Chrom> &genome,
                 unplaced += jtr->second->is_mitocarta();
                 continue; // skip non-coding genes
             }
-            jtr->second->resolve_exons(); // collapse & merge exons
+            jtr->second->resolve_regions(include_introns); // collapse & merge exons
             chrom_genes.push_back(jtr->second);
             total++;
         }
@@ -912,7 +971,7 @@ is_base(char c){
 
 int
 parse_vcf(const string &vcf, vector<Sample *> &samples, const unordered_map<string,uint> &sample_index,
-          unordered_map<string, Chrom> &genome, PopTally pop_tally[SiteType::NTypes][Pop::NPops][SexInfo::NCateg]){
+          unordered_map<string, Chrom> &genome){
 
     //
     // this function will be the main work horse for this
@@ -1239,83 +1298,6 @@ open_out(const string &path, ofstream &fh){
 
 
 int
-write_gene_table(const string &path, vector<string> &chrom_order, const vector<Sample*> &samples,
-                unordered_map<string, Chrom> &genome){
-
-    //
-    // one row per protein-coding gene: per-sample het & called counts and
-    // per-population He for the exons & the whole gene body. Counts are
-    // kept (not rates) so genes can be summed for any downstream gene set,
-    // e.g. random gene sets matched for length as a null
-    //
-
-    ofstream fh;
-    open_out(path, fh);
-
-    const string GENE_REGION_LABELS[GeneSiteType::NGTypes] = {"exon", "genic"};
-
-    fh << "#gene_id\tgene_name\tchrom\tstart\tend\tin_set\texon_bp\tgene_bp";
-    for (uint s = 0; s < samples.size(); s++){
-        for (uint gr = 0; gr < GeneSiteType::NGTypes; gr++){
-            fh << '\t' << samples[s]->id << '.' << GENE_REGION_LABELS[gr] << ".het"
-               << '\t' << samples[s]->id << '.' << GENE_REGION_LABELS[gr] << ".called";
-        }
-    }
-
-    for (uint p = 0; p < Pop::NPops; p++){
-        for (uint x = 0; x < SexInfo::NCateg; x++){
-            for (uint gr = 0; gr < GeneSiteType::NGTypes; gr++){
-                string col = POP_LABLES[p] + '.' + SEX_LABELS[x] + '.' + GENE_REGION_LABELS[gr];
-                fh << '\t' << col << ".He" << '\t' << col << ".sites";
-            }
-        }
-    }
-    fh << '\n';
-
-    for (uint i = 0; i < chrom_order.size(); i++){
-
-        vector<Gene*> &genes = genome[chrom_order[i]].genes;
-
-        for (uint j = 0; j < genes.size(); j++){
-            Gene *g = genes[j];
-
-            fh << g->id << '\t' << g->name << '\t' << g->chrom << '\t' << g->start << '\t' << g->end;
-        
-            if (g->is_mitocarta()){
-                fh << "\t1";
-            }
-            else {
-                fh << "\t0";
-            }
-            fh << '\t' << g->exonic_length() << '\t' << g->end - g->start + 1;
-
-            for (uint s = 0; s < samples.size(); s++){
-                for (uint gr = 0; gr < GeneSiteType::NGTypes; gr++){
-                    fh << '\t' << g->het[s * GeneSiteType::NGTypes + gr]
-                       << '\t' << g->called[s * GeneSiteType::NGTypes + gr];
-                }
-            }
-
-            for (uint p = 0; p < Pop::NPops; p++){
-                for (uint x = 0; x < SexInfo::NCateg; x++){
-                    for (uint gr = 0; gr < GeneSiteType::NGTypes; gr++){
-                        const PopTally &t = g->pop_tally[(gr * Pop::NPops + p) * SexInfo::NCateg + x];
-                        fh << '\t';
-                        write_mean(fh, t.he_sum, t.sites);
-                        fh << '\t' << t.sites;
-                    }
-                }
-            }
-            fh << '\n';
-        } // end of j
-    } // end of i
-
-    fh.close();
-    return 0;
-}
-
-
-int
 clean_up(vector<Sample*> &samples, unordered_map<string, Chrom> &genome){
     // helper func() to free the mem to the pointers
 
@@ -1354,6 +1336,7 @@ help(){
 int main(int argc, char *argv[]){
 
     string vcf, ann, gene_file, arg, pop_file, prefix = "gac_hka";
+    bool include_introns;
     
     // expect at least a 4 arguments
     if (argc < 8){
@@ -1421,16 +1404,10 @@ int main(int argc, char *argv[]){
     unordered_map<string, Chrom> genome;
     vector<string> chrom_order;
     const uint nsamples = samples.size();
-    parse_annotation(ann, genome, target_genes, nsamples, chrom_order);
+    parse_annotation(ann, genome, target_genes, chrom_order);
     
     // parse the vcf file
-    PopTally pop_tally[SiteType::NTypes][Pop::NPops][SexInfo::NCateg];
-    parse_vcf(vcf, samples, sample_index, genome, pop_tally);
-
-    // write output files
-    write_sample_table(prefix + ".samples.tsv", samples);
-    write_pop_table(prefix + ".pops.tsv", samples, pop_tally);
-    write_gene_table(prefix + ".genes.tsv", chrom_order, samples, genome);
+    parse_vcf(vcf, samples, sample_index, genome);
 
     // clean up
     clean_up(samples, genome);
