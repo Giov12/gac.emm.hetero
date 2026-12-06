@@ -8,6 +8,10 @@
 #include <algorithm>
 #include <unordered_map>
 #include <unordered_set>
+#include <random>
+#include <cmath>
+#include <cstdlib>
+#include <climits>
 #include <Sequence/HKA.hpp>
 
 using std::string;
@@ -22,7 +26,10 @@ using std::sort;
 using std::unordered_map;
 using std::unordered_set;
 using std::setprecision;
+using std::mt19937_64;
+using std::uniform_int_distribution;
 using std::make_move_iterator;
+
 
 //
 // Per-gene HKA test (Hudson, Kreitman & Aguade 1987) for each of the three
@@ -34,6 +41,10 @@ using std::make_move_iterator;
 //
 // Thornton, K. (2003). Libsequence: a C++ class library for evolutionary genetic analysis.
 // Bioinformatics, 19(17), 2325-2327.
+//
+// for Watterson A calculation, cite
+// Watterson, G. A. (1975). On the number of segregating sites in genetical models without 
+// recombination. Theoretical population biology, 7(2), 256-276.
 //
 
 typedef unsigned int uint;
@@ -87,6 +98,16 @@ struct Result {
 
 };
 
+struct PopCounts {
+    //
+    // per population tallies for one gene (or the background)
+    //
+    uint   called = 0;   // sites usable in this population (enough alleles & outgroup called)
+    uint   S      = 0;   // segregating sites among the n drawn alleles
+    double D      = 0.0; // summed per-site divergence from the outgroup
+    uint   low_n  = 0;   // sites skipped: fewer than n called alleles
+};
+
 // singleton struct for logging some of the parsing stats
 struct VcfStats {
     uint  records           = 0;
@@ -108,9 +129,9 @@ private:
     bool _in_vcf = false;
 public:
     string id;
-    string pop;
+    Pop   pop;
     
-    Sample(string &id, Sex s, string &p, bool ogrp){
+    Sample(string &id, Sex s, Pop &p, bool ogrp){
         this->id     = id;
         this->pop    = p;
         this->_sex   = s;
@@ -134,8 +155,6 @@ public:
     bool is_outgroup(void){
         return this->_ogrp;
     }
-
-    
 };
 
 class Gene {
@@ -439,6 +458,24 @@ starts_with(const string &str, const string &prefix){
 }
 
 int
+sample_population(const string &sample_id){
+    //
+    // the population is in the sample name,
+    // anything else in the pop map is the outgroup
+    //
+    if (starts_with(sample_id, PAULINA_PREFIX)){
+        return Pop::PAULINA;
+    }
+    if (starts_with(sample_id, BARABARA_PREFIX)){
+        return Pop::BARABARA;
+    }
+    if (starts_with(sample_id, BP_PREFIX)){
+        return Pop::BEAR_PAW;
+    }
+    return -1;
+}
+
+int
 parse_popmap(const string &pop_file, vector<Sample*> &samples, unordered_map<string, uint> &sample_index){
 
     //
@@ -487,14 +524,12 @@ parse_popmap(const string &pop_file, vector<Sample*> &samples, unordered_map<str
             exit(EXIT_FAILURE);
         }
 
-        bool bear_paw  = starts_with(sample_id, BP_PREFIX);
-        bool paulina   = starts_with(sample_id, PAULINA_PREFIX);
-        bool barabara  = starts_with(sample_id, BARABARA_PREFIX);
-        bool outgroup  = (bear_paw || paulina || barabara) == false;
+        int pop_id     = sample_population(sample_id);
+        bool outgroup  = pop_id == -1;
         ogs           += outgroup ? 1 : 0; 
 
         Sex s = sex == 'M' ? Sex::Male : Sex::Female;
-        Sample *sample = new Sample(sample_id, s, pop, outgroup);
+        Sample *sample = new Sample(sample_id, s, pop_id, outgroup);
         
         samples.push_back(sample);        
     }
@@ -841,7 +876,7 @@ find_genes(const uint pos, const Chrom *chrom, vector<Gene*> &hits, vector<bool>
         }
         if (pos <= gene->end){
             hits.push_back(gene);
-            exonic.push_back(gene->is_exonic(pos));
+            exonic.push_back(gene->in_region(pos));
         }
         left++;
     }
@@ -969,13 +1004,86 @@ is_base(char c){
            c == 'a' || c == 'c' || c == 'g' || c == 't' || c == 'n';
 }
 
-int
-parse_vcf(const string &vcf, vector<Sample *> &samples, const unordered_map<string,uint> &sample_index,
-          unordered_map<string, Chrom> &genome){
+double
+watterson_a(const uint nalleles){
+    //
+    // compute the expected number of segregating sites per
+    // unit theta 
+    //
+
+    double a = 0.0;
+
+    for (uint n = 0; n < nalleles; n++){
+        a += 1.0 / (double)n;
+    }
+
+    return a;
+}
+
+uint
+is_segregating(const vector<int> &alleles, uint n, mt19937_64 &rng, vector<int> &pool){
 
     //
-    // this function will be the main work horse for this
-    // code
+    // determine if this site is polymorphic among n alleles
+    // 
+    // To make genes comparable to one another, we will randomy downsample to n
+    // alleles where alleles.size() is larger than n. Reasoning, the more alleles
+    // you have at one gene may make a gene seem more polymorphic compare to another
+    // when it is really a factor of sampling that is driving that difference
+    //
+    // 4 = max alleles, biallelic outgroup alleles + biallelic sites = 4 alleles
+    //
+
+    const uint     m = alleles.size();
+    uint copies[4] = {0, 0, 0, 0};
+
+    for (uint i = 0; i < m; i++){
+        copies[alleles[i]]++;
+    }
+
+    uint largest = 0;
+    for (uint i = 0; i < 4; i++){
+        largest = largest < copies[i] ? copies[i] : largest;
+    }
+
+    if (largest == m){
+        return 0; // monomorphic
+    }
+    if (largest < n){
+        return 1; // not enough alleles
+    }
+
+    //
+    // the first n alleles of the pool are the subsample
+    //
+    pool = alleles;
+    for (uint i = 0; i < n; i++){
+        uniform_int_distribution<uint> pick(i, m - 1);
+        uint j  = pick(rng);
+        int tmp = pool[i];
+        pool[i] = pool[j];
+        pool[j] = tmp;
+
+        if (pool[i] != pool[0]){ // this is segregating
+            return 1;
+        }
+    }
+
+
+}
+
+int
+parse_vcf(const string &vcf, vector<Sample *> &samples, const unordered_map<string,uint> &sample_index,
+          unordered_map<string, Chrom> &genome, const uint n_draw[Pop::NPOPS],
+          mt19937_64 &rng, PopCounts background[Pop::NPOPS], VcfStats &stats){
+
+    //
+    // this function will collect all the sites & attach them to each gene for
+    // testing
+    //
+    // background is a vector containing for each population, the genome-wide (i.e., background)
+    // stands (polymorphism/divergence). n_draw is just the population-specific number of alleles
+    // to pool from to account of missing data
     //
 
     bool gzipped = is_compressed(vcf);
@@ -989,13 +1097,13 @@ parse_vcf(const string &vcf, vector<Sample *> &samples, const unordered_map<stri
     // vectors will be used to count hets at each record
     // for each of the seperate categories
     //
-    vector<int> col_to_sample;                         // vcf sample column -> popmap index
-    vector<size_t> tabs;                               // hold line indices for each tab to avoid allocating seperate strings
-    vector<Gene*> hits;                                // all overlapping genes at pos
-    vector<bool> hit_exonic;                           // pos is exonic at hit Gene
+    vector<uint> pop_cols[Pop::NPOPS]; // ingroup VCF columns per population
+    vector<size_t> tabs;               // hold line indices for each tab to avoid allocating seperate strings
+    vector<Gene*>  hits;               // all overlapping genes at pos
 
     string line, curChrom;
     uint   pos, ncol = 0;
+    int    og_col = -1;
     bool   header = false, on_x = false;
     Chrom *chrom  = nullptr;
     vector<string> parts;
@@ -1023,7 +1131,6 @@ parse_vcf(const string &vcf, vector<Sample *> &samples, const unordered_map<stri
                     }
                     // now parse through
                     ncol = parts.size();
-                    col_to_sample.assign(ncol - 9, -1);
                     uint unmapped = 0;
                     for (uint i = 9; i < ncol; i++){
                         auto itr = sample_index.find(parts[i]);
@@ -1031,6 +1138,13 @@ parse_vcf(const string &vcf, vector<Sample *> &samples, const unordered_map<stri
                             cerr << "Warning: VCF sample " << parts[i] << " is not int he popmap. Ignorning..\n";
                             unmapped++;
                             continue;
+                        }
+                        Sample *sample = samples[itr->second];
+                        if (sample->is_outgroup()){
+                            og_col = (int)ncol;
+                        }
+                        else {
+                            pop_cols[sample->pop].push_back(i);
                         }
                         col_to_sample[i - 9] = itr->second;
                         samples[itr->second]->mark_present();
@@ -1042,6 +1156,11 @@ parse_vcf(const string &vcf, vector<Sample *> &samples, const unordered_map<stri
                         cerr << "Error: sample " << samples[s]->id << " not in vcf\n";
                         exit(EXIT_FAILURE);
                     }
+                }
+
+                if (og_col == -1){
+                    cerr << "Error: Outgroup not found in vcf\n";
+                    exit(EXIT_FAILURE);
                 }
 
                 header = true;
@@ -1058,7 +1177,6 @@ parse_vcf(const string &vcf, vector<Sample *> &samples, const unordered_map<stri
             cerr << "Error: Could not find #CHROM header containg sample information\n";
             exit(1);
         }
-
         records++;
 
         //
@@ -1076,10 +1194,11 @@ parse_vcf(const string &vcf, vector<Sample *> &samples, const unordered_map<stri
             on_x     = curChrom == X;
         }
 
-        if (curChrom == MT || curChrom == Y || starts_with(curChrom, SCAFFOLD_PREFIX)){
-            skip_chrom++;
+        if (chrom == nullptr || curChrom == MT || curChrom == Y){
+            stats.no_gene_chrom++;
             continue;
         }
+
 
         // collect positions of each subfield
         tabs.clear();
@@ -1103,6 +1222,12 @@ parse_vcf(const string &vcf, vector<Sample *> &samples, const unordered_map<stri
             exit(1);
         }
 
+        // check if this site falls past the PAR
+        if (on_x && pos >= PAR_END){
+            stats.haploid_calls++;
+            continue;
+        }
+
         //
         // REF must be a valid nuc. Alt must be '.' (invariant site) or one
         // base (biallelic SNP). Indels, '*' & other non-traditional nucs are skipped
@@ -1110,26 +1235,39 @@ parse_vcf(const string &vcf, vector<Sample *> &samples, const unordered_map<stri
         //
         set_field_bounds(line, tabs, 3, fs, fe);
         if (fe - fs != 1 || !is_base(line[fs])){
-            skip_indel++;
+            stats.not_snp++;
             continue;
         }
 
         // only process biallelic sites
         set_field_bounds(line, tabs, 4, fs, fe);
-        uint nalt;
+        uint nalt = 0;
+        bool snp  = true;
         if (fe - fs == 1 && line[fs] == '.'){
             nalt = 0; // invariant site, every called fish is homozygous REF
         }
-        else if (fe - fs == 1 && is_base(line[fs])){
-            nalt = 1;
-        }
-        else if (line.find(',', fs) < fe){
-            skip_multi++;
-            continue;
+        else if ((fe - fs) % 2 == 0){
+            snp = false; // single bases seperated by commas always have an odd length
         }
         else {
-            skip_indel++;
-            continue;
+            for (size_t i = fs; i < fe; i++){
+                if ((i - fs) % 2 == 0){
+                    if (!is_base(line[i])){
+                        snp = false;
+                        break;
+                    }
+                    nalt++;
+                }
+                else if (line[i] != ','){
+                    snp = false;
+                    break;
+                }
+            } // end of size_t i
+        }
+
+        if (!snp || nalt >= 4){
+            stats.not_snp++;
+            break;
         }
 
         // GT must be the first FORMAT key
@@ -1139,106 +1277,7 @@ parse_vcf(const string &vcf, vector<Sample *> &samples, const unordered_map<stri
             exit(1);
         }
 
-        // are we past the PAR, where females are diploid but males aer haploid?
-        bool male_haploid_zone = on_x && pos > PAR_END;
 
-        // first iteration over the samples to get sample specific stats
-        for (uint k = 9; k < ncol; k++){
-
-            int s = col_to_sample[k - 9];
-            if (s < 0){
-                // ignoring extra samples
-                continue;
-            }
-
-            Sample *sample = samples[s];
-            state[s]       = SiteState::NOT_USED; // default
-
-            if (male_haploid_zone && sample->sex() == SexInfo::Male){
-                male_x_calls++;
-                continue;
-            }
-
-            // parse the gt field
-            set_field_bounds(line, tabs, k, fs, fe);
-            int a1, a2;
-            int ploidy = parse_gt(line, fs, fe, a1, a2);
-
-            if (ploidy == -1){
-                // this was not an expected entry
-                 cerr << "Error: Malformed genotype for " << sample->id << " at "
-                     << curChrom << ':' << pos << '\n';
-                exit(1);
-            }
-            if (ploidy == 0){
-                continue; // missing
-            }
-            if (ploidy == 1){
-                haploid_calls++; // should not be count in denominator
-                continue;
-            }
-            // edge case for incongruent entry
-            if ((uint)a1 > nalt || (uint)a2 > nalt){
-                cerr << "Error: Allele index above the number of ALT alleles for "
-                     << sample->id << " at " << curChrom << ':' << pos << '\n';
-                exit(1);
-            }
-
-            state[s] = a1 != a2 ? SiteState::HET : SiteState::HOM;
-            
-            uint alts = 0;
-            if (a1 > 0){
-                alts++;
-            }
-            if (a2 > 0){
-                alts++;
-            }
-
-            uint sex_grp = sample->sex() == SexInfo::Male ? SexInfo::Male : SexInfo::Female;
-
-            // increment
-            for (uint i = 0; i < sample->pops.size(); i++){
-                uint p = sample->pops[i];
-                alt_count[p][SexInfo::ALL] += alts;
-                allele_n[p][SexInfo::ALL]  += 2;
-                alt_count[p][sex_grp]      += alts;
-                allele_n[p][sex_grp]       += 2;
-            }
-
-        } // end of k
-
-        //
-        // now check if there are any overlapping genes at this pos
-        //
-        find_genes(pos, chrom, hits, hit_exonic);
-        
-        // reset the site types
-        for (uint t = 0; t < SiteType::NTypes; t++){
-            in_region[t] = false;
-        }
-
-        in_region[SiteType::GENOME] = true;
-
-        for (uint h = 0; h < hits.size(); h++){
-            in_region[SiteType::PC_GENIC] = true;
-            if (hit_exonic[h]){
-                in_region[SiteType::PC_EXON] = true;
-            }
-            if (hits[h]->is_mitocarta()){
-                in_region[SiteType::MitoCarta_GENIC] = true;
-                if (hit_exonic[h]){
-                    in_region[SiteType::MitoCarta_EXON] = true;
-                }
-            }
-            else {
-                in_region[SiteType::NON_MitoCarta_GENIC] = true;
-                if (hit_exonic[h]){
-                    in_region[SiteType::NON_MitoCarta_EXON] = true;
-                }
-            }
-        }
-
-        used++;
     } // end of file parsing
 
     close_in_filestream(gzipped, gz_fh, txt_fh);
