@@ -22,13 +22,22 @@ using std::vector;
 using std::cerr;
 using std::cout;
 using std::stoi;
+using std::strtod;
+using std::strtoull;
 using std::sort;
+using std::sqrt;
+using std::erfc; // error function
+using std::floor;
+using std::isfinite;
 using std::unordered_map;
 using std::unordered_set;
 using std::setprecision;
 using std::mt19937_64;
 using std::uniform_int_distribution;
 using std::make_move_iterator;
+using Sequence::HKAdata;
+using Sequence::HKAresults;
+using Sequence::calcHKA;
 
 
 //
@@ -48,7 +57,6 @@ using std::make_move_iterator;
 //
 
 typedef unsigned int uint;
-typedef unsigned long ulong;
 
 //
 // global constants for this analysis
@@ -220,6 +228,13 @@ public:
     uint         end;
     vector<Exon> regions;
 
+    //
+    // keep a tracker for each pop
+    //
+    PopCounts counts[Pop::NPOPS];
+    uint og_missing = 0; // sites where outgroup missing gt information
+    uint  og_varies = 0; // sites where outgroup is heterozygous
+
     Gene (string id_, string name, string chrom, uint start, uint end){
         this->id    = id_;
         this->name  = name;
@@ -299,6 +314,10 @@ public:
 
     bool is_coding(void) const {
         return this->_coding;
+    }
+
+    string symbol(void) const {
+        return this->name.empty() ? "NA" : this->name;
     }
  
 };
@@ -419,7 +438,6 @@ read_line(bool gzipped, gzFile &gz_fh, ifstream &fh, string &line){
     return true;
 }
 
-
 int
 parse_tabular(string &line, vector<string> &parts){
 
@@ -447,6 +465,23 @@ parse_tabular(string &line, vector<string> &parts){
     }
 
     return 0;
+}
+
+bool
+parse_double(const string &val, double &out){
+    char *end;
+    out = strtod(val.c_str(), &end);
+    return !val.empty() && *end == '\0';
+}
+
+bool
+parse_ulong(const string &val, unsigned long long &out){
+    char *end;
+    if (val.empty() || val[0] == '-'){
+        return false;
+    }
+    out = strtoull(val.c_str(), &end, 10);
+    return *end == '\0';
 }
 
 bool
@@ -529,9 +564,12 @@ parse_popmap(const string &pop_file, vector<Sample*> &samples, unordered_map<str
         ogs           += outgroup ? 1 : 0; 
 
         Sex s = sex == 'M' ? Sex::Male : Sex::Female;
-        Sample *sample = new Sample(sample_id, s, pop_id, outgroup);
+        Pop p = (Pop)pop_id;
+        Sample *sample = new Sample(sample_id, s, p, outgroup);
         
-        samples.push_back(sample);        
+        sample_index[sample_id] = samples.size();
+        samples.push_back(sample);
+        
     }
 
     fh.close();
@@ -550,6 +588,43 @@ parse_popmap(const string &pop_file, vector<Sample*> &samples, unordered_map<str
     return 0;
 
 };
+
+int
+set_min_alleles(vector<Sample*> &samples, uint pop_sizes[Pop::NPOPS], uint n_draws[Pop::NPOPS],
+                double &fraction){
+    //
+    // helper function to calculate the minimum num of alleles statisfying
+    // the fraction double, for each population
+    //
+    
+    // first, reset
+
+    for (uint p = 0; p < Pop::NPOPS; p++){
+        pop_sizes[p] = 0;
+    }
+
+    // second, count
+    for (uint i = 0; i < samples.size(); i++){
+        if (!samples[i]->is_outgroup()){
+            pop_sizes[samples[i]->pop]++;
+        }
+    }
+
+    // now calculate n for each pop
+    string names[Pop::NPOPS] = {"Paulina", "Barabara", "Bear_Paw"};
+    for (uint p = 0; p < Pop::NPOPS; p++){
+        // 2 = diploid, 1e-9 keeps (e.g., 0.7 * 10 from flooring to 6)
+        n_draws[p] = floor(fraction * 2 * pop_sizes[p] + 1e-9);
+        if (n_draws[p] < 2){
+            cerr << "Error: n = " << n_draws[p] << " allele copies for " << names[p]
+                 << "; at least 2 are needed to see polymorphism\n";
+            exit(EXIT_FAILURE);
+        }
+        cerr << names[p] << ": n = " << n_draws[p] << " of " << 2 * pop_sizes[p] << " allele copies\n";
+    }
+
+    return 0;
+}
 
 void
 parse_attributes(string &attributes, vector<Attribute> &atrbVec){
@@ -602,7 +677,7 @@ parse_attributes(string &attributes, vector<Attribute> &atrbVec){
 }
 
 bool 
-in_par(const Gene *gene){
+skip_par(const Gene *gene){
     // checks if this gene overlaps or is contained int the PAR region in stickleback
 
     if (gene->chrom != X){
@@ -614,8 +689,8 @@ in_par(const Gene *gene){
 
 int
 parse_annotation(const string &ann, unordered_map<string, Chrom> &genome,
-                 unordered_set<string> &target_genes, 
-                 vector<string> &chrom_order, const bool include_introns){
+                 unordered_set<string> &target_genes, vector<string> &chrom_order, 
+                 vector<Gene*> &mitocarta_genes, const bool include_introns){
     //
     // collect all protien-coding genes and tag the mitocarta genes
     //
@@ -738,13 +813,19 @@ parse_annotation(const string &ann, unordered_map<string, Chrom> &genome,
 
         chrom_genes.reserve(genes.size()); // reserve enough space
         for (auto jtr = genes.begin(); jtr != genes.end(); jtr++){
-            if (!jtr->second->is_coding() || in_par(jtr->second)){
-                unplaced += jtr->second->is_mitocarta();
-                continue; // skip non-coding genes
+            if (!jtr->second->is_coding() || skip_par(jtr->second)){
+                unplaced += jtr->second->is_mitocarta() ? 1 : 0;
+                delete jtr->second;
+                continue; // skip non-coding genes or genes on haploid regions
             }
             jtr->second->resolve_regions(include_introns); // collapse & merge exons
             chrom_genes.push_back(jtr->second);
             total++;
+
+            // store for testing
+            if (jtr->second->is_mitocarta()){
+                mitocarta_genes.push_back(jtr->second);
+            }
         }
 
         // now sort for downstream binary search
@@ -809,43 +890,13 @@ load_target_genes(const string &genes_file, unordered_set<string> &targets){
 }
 
 int
-is_hetero(string &geno){
-    
-    // return 1 if this is a heterozygous
-    // genotype, else 0
-
-    if (geno.empty()){
-        cerr << "Error: Encountered a not a valid genotype call\n";
-        exit(1);
-    }
-
-    string a1, a2;
-    uint start = 0, end = 0, length = geno.size();
-
-    while (end < length){
-        if (geno[end] == '/' || geno[end] == '|'){
-            if (a1.empty()){
-                a1 = geno.substr(start, end - start);
-            }
-            start = end + 1;
-        }
-        end++;
-    }
-
-    a2 = geno.substr(start);
-
-    return a1 == a2 ? 0 : 1;
-}
-
-int
-find_genes(const uint pos, const Chrom *chrom, vector<Gene*> &hits, vector<bool> &exonic){
+find_genes(const uint pos, const Chrom *chrom, vector<Gene*> &hits){
     //
     // collect every gene that has an overlap with pos &
     // whether pos is exonic in that gene
     //
 
     hits.clear();
-    exonic.clear();
 
     if (chrom == nullptr || chrom->genes.empty()){
         return 1;
@@ -874,9 +925,8 @@ find_genes(const uint pos, const Chrom *chrom, vector<Gene*> &hits, vector<bool>
         if (gene->start > pos){
             break;
         }
-        if (pos <= gene->end){
+        if (pos <= gene->end && gene->in_region(pos)){
             hits.push_back(gene);
-            exonic.push_back(gene->in_region(pos));
         }
         left++;
     }
@@ -979,7 +1029,7 @@ parse_pos(const string &line, size_t start, size_t end, uint &pos){
         return false; // should not happen, truncated line
     }
 
-    ulong val = 0;
+    unsigned long val = 0;
     for (size_t i = start; i < end; i++){
         if (line[i] < '0' || line[i] > '9'){
             return false;
@@ -1000,8 +1050,8 @@ parse_pos(const string &line, size_t start, size_t end, uint &pos){
 bool
 is_base(char c){
     // small helper func() to just ensure this is a valid nucleotide entry
-    return c == 'A' || c == 'C' || c == 'G' || c == 'T' || c == 'N' ||
-           c == 'a' || c == 'c' || c == 'g' || c == 't' || c == 'n';
+    return c == 'A' || c == 'C' || c == 'G' || c == 'T' ||
+           c == 'a' || c == 'c' || c == 'g' || c == 't';
 }
 
 double
@@ -1013,7 +1063,7 @@ watterson_a(const uint nalleles){
 
     double a = 0.0;
 
-    for (uint n = 0; n < nalleles; n++){
+    for (uint n = 1; n < nalleles; n++){
         a += 1.0 / (double)n;
     }
 
@@ -1068,8 +1118,7 @@ is_segregating(const vector<int> &alleles, uint n, mt19937_64 &rng, vector<int> 
             return 1;
         }
     }
-
-
+    return 0;
 }
 
 int
@@ -1098,19 +1147,17 @@ parse_vcf(const string &vcf, vector<Sample *> &samples, const unordered_map<stri
     // for each of the seperate categories
     //
     vector<uint> pop_cols[Pop::NPOPS]; // ingroup VCF columns per population
+    vector<int> alleles[Pop::NPOPS];   // called allele copies per population at this site
+    vector<int> pool;                  // space for the randomly selected n genes
     vector<size_t> tabs;               // hold line indices for each tab to avoid allocating seperate strings
     vector<Gene*>  hits;               // all overlapping genes at pos
-
+    
     string line, curChrom;
     uint   pos, ncol = 0;
     int    og_col = -1;
     bool   header = false, on_x = false;
     Chrom *chrom  = nullptr;
     vector<string> parts;
-
-    // counters for logging to standard error
-    ulong records = 0, used = 0, skip_chrom = 0, skip_indel = 0, skip_multi = 0;
-    ulong haploid_calls = 0, male_x_calls = 0;
 
     while (read_line(gzipped, gz_fh, txt_fh, line)){
 
@@ -1124,30 +1171,29 @@ parse_vcf(const string &vcf, vector<Sample *> &samples, const unordered_map<stri
                     line.pop_back(); // we need to parse this file
                 } 
                 parse_tabular(line, parts);
-                    if (parts.size() < 10){
-                        // there is no genotype info here
-                        cerr << "No sample information found in " << vcf << '\n';
-                        exit(1);
+                if (parts.size() < 10){
+                    // there is no genotype info here
+                    cerr << "No sample information found in " << vcf << '\n';
+                    exit(1);
+                }
+                // now parse through
+                ncol = parts.size();
+                uint unmapped = 0;
+                for (uint i = 9; i < ncol; i++){
+                    auto itr = sample_index.find(parts[i]);
+                    if (itr == sample_index.end()){
+                        cerr << "Warning: VCF sample " << parts[i] << " is not int he popmap. Ignorning..\n";
+                        unmapped++;
+                        continue;
                     }
-                    // now parse through
-                    ncol = parts.size();
-                    uint unmapped = 0;
-                    for (uint i = 9; i < ncol; i++){
-                        auto itr = sample_index.find(parts[i]);
-                        if (itr == sample_index.end()){
-                            cerr << "Warning: VCF sample " << parts[i] << " is not int he popmap. Ignorning..\n";
-                            unmapped++;
-                            continue;
-                        }
-                        Sample *sample = samples[itr->second];
-                        if (sample->is_outgroup()){
-                            og_col = (int)ncol;
-                        }
-                        else {
-                            pop_cols[sample->pop].push_back(i);
-                        }
-                        col_to_sample[i - 9] = itr->second;
-                        samples[itr->second]->mark_present();
+                    Sample *sample = samples[itr->second];
+                    if (sample->is_outgroup()){
+                        og_col = (int)i;
+                    }
+                    else {
+                        pop_cols[sample->pop].push_back(i);
+                    }
+                    samples[itr->second]->mark_present();
                 }
 
                 // now check that every sample is in the vcf
@@ -1177,7 +1223,6 @@ parse_vcf(const string &vcf, vector<Sample *> &samples, const unordered_map<stri
             cerr << "Error: Could not find #CHROM header containg sample information\n";
             exit(1);
         }
-        records++;
 
         //
         // are we switching chromosomes?
@@ -1229,6 +1274,15 @@ parse_vcf(const string &vcf, vector<Sample *> &samples, const unordered_map<stri
         }
 
         //
+        // check if this pos falls within 1 or more genes
+        //
+        find_genes(pos, chrom, hits);
+        if (hits.empty()){
+            stats.outside++;
+            continue;
+        }
+
+        //
         // REF must be a valid nuc. Alt must be '.' (invariant site) or one
         // base (biallelic SNP). Indels, '*' & other non-traditional nucs are skipped
         // so they don't count in the denominator
@@ -1267,7 +1321,7 @@ parse_vcf(const string &vcf, vector<Sample *> &samples, const unordered_map<stri
 
         if (!snp || nalt >= 4){
             stats.not_snp++;
-            break;
+            continue;
         }
 
         // GT must be the first FORMAT key
@@ -1277,43 +1331,289 @@ parse_vcf(const string &vcf, vector<Sample *> &samples, const unordered_map<stri
             exit(1);
         }
 
+        // get the outgroup allele
+        int og_allele, a1, a2;
+        set_field_bounds(line, tabs, og_col, fs, fe);
+        int ploidy = parse_gt(line, fs, fe, a1, a2);
 
+        if (ploidy == -1){
+            cerr << "Error: Malformed outgroup genotype at " << curChrom << ':' << pos << '\n';
+            exit(EXIT_FAILURE);
+        }
+        else if (ploidy <= 1){
+            stats.haploid_calls += ploidy; // can't call polymorphism here
+            continue;
+        }
+        if ((uint)a1 > nalt || (uint)a2 > nalt){
+            cerr << "Error: Outgroup allele index above the number of ALT alleles at "
+                 << curChrom << ':' << pos << '\n';
+            exit(EXIT_FAILURE);
+        }
+        if (a1 == -1){
+            stats.og_missing++;
+            for (uint h = 0; h < hits.size(); h++){
+                hits[h]->og_missing++;
+            }
+            continue;
+        }
+        else if (a1 != a2){
+            stats.og_varies++;
+            for (uint h = 0; h < hits.size(); h++){
+                hits[h]->og_varies++;
+            }
+            continue;
+        }
+        else {
+            og_allele = a1;
+        }
+
+        //
+        // collect the called ingroup allele copies per population
+        //
+        for (uint p = 0; p < Pop::NPOPS; p++){
+            alleles[p].clear();
+            for (uint k = 0; k < pop_cols[p].size(); k++){
+                set_field_bounds(line, tabs, pop_cols[p][k], fs, fe);
+                int ploidy = parse_gt(line, fs, fe, a1, a2);
+
+                if (ploidy == -1){
+                    cerr << "Error: Malformed genotype in column " << pop_cols[p][k] + 1 << " at "
+                         << curChrom << ':' << pos << '\n';
+                    exit(1);
+                }
+                if (ploidy == 1){
+                    stats.haploid_calls++; // treated as missing
+                    continue;
+                }
+                if (ploidy == 0){
+                    continue;
+                }
+                if ((uint)a1 > nalt || (uint)a2 > nalt){
+                    cerr << "Error: Allele index above the number of ALT alleles in column "
+                         << pop_cols[p][k] + 1 << " at " << curChrom << ':' << pos << '\n';
+                    exit(1);
+                }
+                alleles[p].push_back(a1);
+                alleles[p].push_back(a2);
+            }
+        }
+
+        //
+        // if every gene in hits is not mitocarta,
+        // throw it into the background
+        //
+        bool has_mitocarta = false;
+        for (uint h = 0; h < hits.size(); h++){
+            if (hits[h]->is_mitocarta()){
+                has_mitocarta = true;
+                break;
+            }
+        }
+
+        //
+        // enough alleles?
+        //
+        for (uint p = 0; p < Pop::NPOPS; p++){
+            uint m = alleles[p].size();
+            if (m < n_draw[p]){
+                stats.low_n[p]++;
+                for (uint h = 0; h < hits.size(); h++){
+                    hits[h]->counts[p].low_n++;
+                }
+                continue;
+            }
+
+            // polymorphic?
+            uint seg = is_segregating(alleles[p], n_draw[p], rng, pool);
+
+            // divergence: share of all called alleles that differe from outgroup
+            uint diff = 0;
+            for (uint i = 0; i < m; i++){
+                if (alleles[p][i] != og_allele){
+                    diff++;
+                }
+            }
+
+            double d = (double)diff / (double)m;
+            
+            stats.used[p]++;
+            for (uint h = 0; h < hits.size(); h++){
+                PopCounts &c = hits[h]->counts[p];
+                c.called++;
+                c.S += seg;
+                c.D += d;
+            }
+            if (!has_mitocarta){
+                background[p].called++;
+                background[p].S += seg;
+                background[p].D += d;
+            }
+        }
     } // end of file parsing
 
     close_in_filestream(gzipped, gz_fh, txt_fh);
 
-    if (!header){
-        cerr << "Error: Could not find #CHROM header containing sample information\n";
-        exit(1);
+    return 0;
+}
+
+int
+test_gene(const PopCounts &gene, const PopCounts &bg, uint n, uint min_called, Result &res){
+    //
+    // two-locus HKA: {mitocarta gene, pooled background}, df = 1
+    //
+
+    double theta;
+
+    if (gene.called < min_called){
+        res.status = "too_few_called_sites";
+        return 1;
+    }
+    else if (gene.S == 0 && gene.D == 0.0){
+        res.status = "no_polymorphism_or_divergence";
+        return 1;
     }
 
-    cerr << "Records read: " << records << '\n'
-         << "  used (SNP or invariant on assembled chromosomes): " << used << '\n'
-         << "  skipped, MT / Y / unplaced contig: " << skip_chrom << '\n'
-         << "  skipped, indel / symbolic / spanning deletion: " << skip_indel << '\n'
-         << "  skipped, multiallelic: " << skip_multi << '\n'
-         << "Male genotypes ignored past the XIX PAR (" << PAR_END << "): " << male_x_calls << '\n';
+    // create the HKAdata struct
+    vector<HKAdata> data;
+    data.push_back(HKAdata(gene.S, 0, gene.D, n, 1));
+    data.push_back(HKAdata(bg.S, 0, bg.D, n, 1));
 
-    if (haploid_calls > 0){
-        cerr << "Warning: " << haploid_calls << " haploid genotype calls were ignored\n";
+    HKAresults hka = calcHKA(data);
+
+    theta   = hka.thetas[0];
+    res.E_S = theta * watterson_a(n);
+    res.E_D = theta * (hka.That + 0.5 * (1.0 + hka.fhat));
+    res.X2  = hka.xsq;
+
+    if (!isfinite(res.X2) || res.E_S <= 0.0){
+        res.status = "hka_failed";
+        return 1;
+    }
+
+    res.ratio  = (double)gene.S / res.E_S;
+    res.p      = erfc(sqrt(res.X2 / 2.0)); // chi-square upper tail, df = 1
+    res.tested = true;
+    res.status = "tested";
+
+    return 0;
+}
+
+int
+benjamini_hochberg(vector<Result> &rows){
+
+    //
+    // account for multiple testing by computing q-values
+    // within each population. Sort the pvals & then
+    // q_i = p_i * T / rank
+    //
+
+    vector<uint> idx;
+    for (uint i = 0; i < rows.size(); i++){
+        if (rows[i].tested){
+            idx.push_back(i);
+        }
+    }
+
+    if (idx.empty()){
+        return 0;
+    }
+
+    // sort from smallest to largest
+    sort(idx.begin(), idx.end(), [&rows](uint a, uint b){
+        return rows[a].p < rows[b].p;
+    });
+
+    const double T = (double)idx.size();
+    double running = 1.0;
+    const int num  = (int)idx.size() - 1;
+
+    // iterate from largest to smallest
+    for (int r = num; r >= 0; r--){
+        double q = rows[idx[r]].p * T / (double)(r + 1);
+        running  = q < running ? q : running;
+        rows[idx[r]].q = running;
     }
 
     return 0;
 }
 
+int
+test_genes(vector<Result> results[Pop::NPOPS], uint bg_genes[Pop::NPOPS], PopCounts background[Pop::NPOPS],
+          uint n_draw[NPOPS], unordered_map<string, Chrom> &genome, vector<Gene*> &mitocarta_genes, const uint &min_called){
+    //
+    // loop through & test each of the mitocarta genes for each population
+    //
+
+    string names[Pop::NPOPS] = {"Paulina", "Barabara", "Bear_Paw"};
+
+    //
+    // we need to ensure that there are background genes showing
+    // some sort of polymorphism (i.e., segregating sites)
+    //
+    for (uint p = 0; p < Pop::NPOPS; p++){
+        if (background[p].called == 0 || background[p].S == 0){
+            cerr << "Error: the " << names[p] << " background has no usable sites or no polymorphism\n";
+            exit(EXIT_FAILURE);
+        }
+
+        for (auto itr = genome.begin(); itr != genome.end(); itr++){
+            vector<Gene*> &genes = itr->second.genes;
+            for (uint g = 0; g < genes.size(); g++){
+                if (!genes[g]->is_mitocarta() && genes[g]->counts[p].called > 0){
+                    bg_genes[p]++;
+                }
+            }
+        }
+    } // end of first p loop
+
+    //
+    // now, test every mitocarta gene
+    //
+    for (uint p = 0; p < Pop::NPOPS; p++){
+        results[p].resize(mitocarta_genes.size());
+        for (uint i = 0; i < mitocarta_genes.size(); i++){
+            test_gene(mitocarta_genes[i]->counts[p], background[p], n_draw[p], min_called, results[p][i]);
+        }
+        benjamini_hochberg(results[p]);
+    } // end of second p loop
+
+    return 0;
+    
+}
 
 int
-write_mean(ofstream &fh, double sum, ulong n){
-    //
-    // mean, or NA when nothing was counted
-    //
-    if (n == 0){
-        fh << "NA";
-    }
-    else {
-        fh << sum / (double)n;
-    }
+flag_pop_specific(vector<Result> results[NPOPS], double ratio_cut){
 
+    //
+    // mark results that show population specific
+    // indications of balancing selection
+    //
+
+    const uint ngenes = results[0].size();
+
+    for (uint g = 0; g < ngenes; g++){
+        for (uint p = 0; p < Pop::NPOPS; p++){
+            const Result &focal = results[p][g];
+            if (!focal.tested || focal.q >= 0.05 || focal.ratio < ratio_cut){
+                continue;
+            }
+
+            bool others_non_sig = true;
+            for (uint o = 0; o < Pop::NPOPS; o++){
+                if (o == p){
+                    continue;
+                }
+                const Result &other = results[o][g];
+                if (!other.tested || other.p <= 0.5 || other.ratio >= 1.2){
+                    others_non_sig = false;
+                    break;
+                }
+            }
+            if (others_non_sig){
+                results[p][g].pop_specific = true;
+            }
+        }
+    }
     return 0;
 }
 
@@ -1334,6 +1634,85 @@ open_out(const string &path, ofstream &fh){
     return 0;
 }
 
+int
+write_num(ofstream &out, bool ok, double val){
+    //
+    // value, or NA for untested genes
+    //
+    if (ok){
+        out << val;
+    }
+    else {
+        out << "NA";
+    }
+
+    return 0;
+}
+
+int
+write_table(const string &path, const vector<Gene*> &mitocarta_genes, const vector<Result> results[Pop::NPOPS]){
+
+    //
+    // one row per mitocarta gene per population, untested genes included
+    // with NA & the reason in the status column
+    //
+
+    ofstream fh;
+    open_out(path, fh);
+
+    string names[Pop::NPOPS] = {"Paulina", "Barabara", "Bear_Paw"};
+
+    fh << "#population\tgene_id\tgene_name\tchrom\tstart\tend\tregion_bp\tcalled_sites"
+       << "\tlow_n_sites\toutgroup_missing_sites\toutgroup_varies_sites"
+       << "\tS\tE_S\tD\tE_D\tS_over_E_S\tX2\tp\tq\tdirection\tpop_specific\tstatus\n";
+
+    for (uint p = 0; p < Pop::NPOPS; p++){
+        for (uint g = 0; g < mitocarta_genes.size(); g++){
+            const Gene *gene    = mitocarta_genes[g];
+            const PopCounts &c  = gene->counts[p];
+            const Result &r     = results[p][g];
+
+            fh << names[p] << '\t' << gene->id << '\t' << gene->symbol() << '\t' << gene->chrom << '\t'
+               << gene->start << '\t' << gene->end << '\t' << gene->length() << '\t'
+               << c.called << '\t' << c.low_n << '\t' << gene->og_missing << '\t' << gene->og_varies << '\t'
+               << c.S << '\t';
+            write_num(fh, r.tested, r.E_S);
+            fh << '\t' << c.D << '\t';
+            write_num(fh, r.tested, r.E_D);
+            fh << '\t';
+            write_num(fh, r.tested, r.ratio);
+            fh << '\t';
+            write_num(fh, r.tested, r.X2);
+            fh << '\t';
+            write_num(fh, r.tested, r.p);
+            fh << '\t';
+            write_num(fh, r.tested, r.q);
+            fh << '\t';
+
+            if (!r.tested){
+                fh << "NA";
+            }
+            else if (r.ratio > 1.0){
+                fh << "excess";  // more polymorphism than divergence predicts: possible balancing selection
+            }
+            else {
+                fh << "deficit"; // less: sweep or purifying selection
+            }
+
+            fh << '\t';
+            if (r.pop_specific){
+                fh << "yes";
+            }
+            else {
+                fh << "no";
+            }
+            fh << '\t' << r.status << '\n';
+        }
+    }
+
+    fh.close();
+    return 0;
+}
 
 
 int
@@ -1374,11 +1753,14 @@ help(){
 
 int main(int argc, char *argv[]){
 
-    string vcf, ann, gene_file, arg, pop_file, prefix = "gac_hka";
-    bool include_introns;
+    string val, vcf, ann, gene_file, arg, pop_file, prefix = "gac_hka";
+    bool include_introns = false;
+    double fraction = 0.80, ratio_cut = 1.5;
+    unsigned long long seed = 1, ulong_val; // seed is 64-bit for the random generator
+    uint min_called = 500;
     
     // expect at least a 4 arguments
-    if (argc < 8){
+    if (argc < 9){
         help();
     }
 
@@ -1387,25 +1769,62 @@ int main(int argc, char *argv[]){
         if (arg == "-h"){
             help();
         }
-        if (i + 1 >= argc){
+
+        // check flag without values first
+        if (arg == "-i"){
+            include_introns = true;
+            continue;
+        }
+        else if (i + 1 >= argc){
             cerr << "Error: " << arg << " is missing a value or is unknown\n";
             exit(EXIT_FAILURE);
         }
 
+        val = argv[++i];
+
         if (arg == "-v"){
-            vcf = argv[++i];
+            vcf = val;
         }
         else if (arg == "-a"){
-            ann = argv[++i];
+            ann = val;
         }
-        else if (arg == "-m"){
-            gene_file = argv[++i];
+        else if (arg == "-g"){
+            gene_file = val;
         }
         else if (arg == "-o"){
-            prefix = argv[++i];
+            prefix = val;
         }
         else if (arg == "-p"){
-            pop_file = argv[++i];
+            pop_file = val;
+        }
+        else if (arg == "-f"){
+            if (!parse_double(val, fraction) || fraction <= 0.0 || fraction > 1.0){
+                cerr << "Error: -f must be a number in (0, 1], got " << val << '\n';
+                exit(EXIT_FAILURE);
+            }
+        }
+        else if (arg == "-s"){
+            if (!parse_ulong(val, seed)){
+                cerr << "Error: -s must be a non-negative integer, got " << val << '\n';
+                exit(EXIT_FAILURE);
+            }
+        }
+        else if (arg == "-c"){
+            if (!parse_ulong(val, ulong_val) || ulong_val > UINT_MAX){
+                cerr << "Error: -c must be a non-negative integer, got " << val << '\n';
+                exit(EXIT_FAILURE);
+            }
+            min_called = (uint)ulong_val;
+        }
+        else if (arg == "-x"){
+            if (!parse_double(val, ratio_cut) || ratio_cut <= 0.0){
+                cerr << "Error: -x must be a positive number, got " << val << '\n';
+                exit(EXIT_FAILURE);
+            }
+        }
+        else {
+            cerr << "Error: unknown option " << arg << '\n';
+            help();
         }
     }
     
@@ -1432,6 +1851,12 @@ int main(int argc, char *argv[]){
     parse_popmap(pop_file, samples, sample_index);
 
     //
+    // calculate min alleles per population
+    //
+    uint pop_sizes[NPOPS], n_draw[NPOPS];
+    set_min_alleles(samples, pop_sizes, n_draw, fraction);
+
+    //
     // load the mitocarta genes
     //
     unordered_set<string> target_genes;
@@ -1442,11 +1867,36 @@ int main(int argc, char *argv[]){
     //
     unordered_map<string, Chrom> genome;
     vector<string> chrom_order;
-    const uint nsamples = samples.size();
-    parse_annotation(ann, genome, target_genes, chrom_order);
+    vector<Gene*> mitocarta_genes;
+    parse_annotation(ann, genome, target_genes, chrom_order, mitocarta_genes, include_introns);
     
-    // parse the vcf file
-    parse_vcf(vcf, samples, sample_index, genome);
+    // parse the vcf file & grab the variant positions
+    // & count the number of covered sites
+    mt19937_64 rgn(seed);
+    PopCounts background[Pop::NPOPS];
+    VcfStats vcfstats;
+    parse_vcf(vcf, samples, sample_index, genome, n_draw, rgn, background, vcfstats);
+
+    //
+    // now test each mitocarta gene
+    //
+
+    uint bg_genes[Pop::NPOPS] = {0, 0, 0};
+    vector<Result> results[Pop::NPOPS];
+    test_genes(results, bg_genes, background, n_draw, genome, mitocarta_genes, min_called);
+
+    //
+    // flag genes showing signs of pop-specific balancing selection
+    //
+    flag_pop_specific(results, ratio_cut);
+
+    //
+    // write the results
+    //
+    write_table(prefix + ".hka.tsv", mitocarta_genes, results);
+
+    cerr << "Wrote " << prefix << ".hka.tsv & " << prefix << ".summary.txt\n";
+
 
     // clean up
     clean_up(samples, genome);
