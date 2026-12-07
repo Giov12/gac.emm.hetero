@@ -526,7 +526,7 @@ parse_popmap(const string &pop_file, vector<Sample*> &samples, unordered_map<str
         exit(EXIT_FAILURE);
     }
 
-    string line, sample_id, pop;
+    string line, sample_id;
     vector<string> parts;
     uint ogs = 0;
     char sex;
@@ -551,7 +551,6 @@ parse_popmap(const string &pop_file, vector<Sample*> &samples, unordered_map<str
             exit(EXIT_FAILURE);
         }
         sample_id = parts[0];
-        pop       = parts[1];
         sex       = parts[2][0];
 
         if (sex != 'M' && sex != 'F'){
