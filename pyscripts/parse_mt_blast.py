@@ -154,16 +154,67 @@ def set_mt_neighborhood() -> int:
 
     return 0
 
+def merge_hits(hit_map: dict[str, list[Hit]]) -> int:
+    """merge the hits into one big hit depending on distance or neighorhood"""
+
+    global max_dist, mt_neigborhood
+
+    # first, sort the hits
+    for hits in hit_map.values():
+        hits.sort(key= lambda hit: (hit.start, hit.end))
+
+    # next cluster
+    new_map = defaultdict(list)
+
+    for subj, hits in hit_map.items():
+        if (len(hits) == 1):
+            new_map[subj].append(hits.pop())
+            continue
+        # add the first hit to start the chain
+        new_map[subj].append(hits[0])
+        for i in range(1, len(hits)):
+            prev = new_map[subj][-1]
+            nxt  = hits[i]
+            
+    
+
 def parse_blast() -> int:
     """parse the blast output file to load the hits"""
 
     global blast_file, min_bp, min_percent
 
     fh      = file_opener(blast_file)
-    hit_map = defaultdict(list) # subject -> query, 
+    hit_map = defaultdict(list) # subject -> list[Hit]
 
+    for line in fh:
+        if (len(line) == 0 or line[0] == '#' or line[0] == '\n'):
+            continue
+        fields  = line.split('\t')
+        assert len(fields) == 12, f"Error: Expected 12 columns in blast file. Offending line: {line}"
+        hit_len = int(fields[3])
+        hit_per = float(fields[2])
+        if (hit_len < min_bp or hit_per < min_percent):
+            continue
+        query  = fields[0]
+        subj   = fields[1]
+        qstart = int(fields[6])
+        qend   = int(fields[7])
+        sstart = int(fields[8])
+        send   = int(fields[9])
+
+        if (qstart > qend):
+            qstart, qend = qend, qstart
+        if (sstart > send):
+            sstart, send = send, sstart
+        hit_map[subj].append(Hit(query, qstart, qend, sstart, send))
 
     fh.close()
+
+    if (len(hit_map) == 0):
+        sys.exit(f"Error: No blast records obtained from {blast_file}")
+
+    # merge the hits
+    merge_hits(hit_map)
 
 
 def main() -> int:
