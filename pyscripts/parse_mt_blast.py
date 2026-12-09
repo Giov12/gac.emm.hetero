@@ -4,128 +4,75 @@ import argparse
 import sys
 import os
 import gzip
-import textwrap
+from typing import TextIO
+from collections import defaultdict
 
-target_file = ''
-ref_fasta   = ''
-ann_file    = ''
-outName     = "candidate_seqs.fa.gz"
-targets     = set()
-chroms      = set()
-genes       = dict()
+blast_file     = ''
+mt_id          = ''
+ann_file       = ''
+max_dist       = 10_000
+min_bp         = 20
+min_percent    = 0.70
+outName        = "merged_mt_hits.tsv"
+mt_neigborhood = dict() # gene_id -> INDEX
 
-# create once
-_DNA_COMPLEMENT = str.maketrans("ATCGatcgNn", "TAGCtagcNn")
+class Hit:
 
-class Seq:
-    
-    __slots__ = ("header", "seq")
+    __slots__ = ("query", "qstart", "qend", "sstart", "send")
 
-    def __init__(self, header: str, seq: str) -> None:
-        self.header = header
-        self.seq    = seq
-
-    def __len__(self) -> int:
-        return len(self.seq)
-
-class Transcript:
-
-    __slots__ = ("id", "exons")
-
-    def __init__(self, id_: str) -> None:
-        self.id    = id_
-        self.exons = list()
-
-    def add_exons(self, start: int, end: int) -> None:
-        self.exons.append((start - 1, end)) # set the indices to be 0-based
-
-    def get_exons(self) -> list[tuple[int, int]]:
-        self.exons.sort(key = lambda x: x[0])
-        return self.exons
-    
-class Gene:
-
-    __slots__ = ("id", "chr", "transcripts", "strand")
-
-    def __init__(self, id_: str, chrom: str, strand: str) -> None:
-        self.id          = id_
-        self.chr         = chrom
-        self.transcripts = list()
-        self.strand      = strand
-
-    
-    def add_transcript(self, transcript_id: str, start: int, end: int) -> int:
-        for i in range(len(self.transcripts)):
-            if (self.transcripts[i].id == transcript_id):
-                self.transcripts[i].add_exons(start, end)
-                return 0
-            
-        #
-        # if not executed, add the transcript
-        #
-        transcript = Transcript(transcript_id)
-        transcript.add_exons(start, end)
-        self.transcripts.append(transcript)
-        return
-    
-    def get_transcripts(self) -> list[Transcript]:
-        return self.transcripts
+    def __init__(self, query: str, qstart: int, qend: int, sstart: int, send: int) -> None:
+        self.query  = query
+        self.qstart = qstart
+        self.qend   = qend
+        self.sstart = sstart
+        self.send   = send
     
 
 def get_arguments() -> int:
-    """grab the input files & optional output file name"""
+    """grab the input files & variables used for merging hits"""
 
-    global target_file, ref_fasta, outName, ann_file
+    global blast_file, mt_id, outName, ann_file, max_dist, min_bp, min_percent
     
-    desc   = "Generate concatenated exonic sequences for genes/transcripts of interest"
+    desc   = "Merge together blast hits from MT genes"
     parser = argparse.ArgumentParser(description=desc)
 
     # help messages & description
-    thelp = "A list of gene_ids to extract from the reference genome"
+    bhelp = "Blast output file generated with -outfmt 6"
     ahelp = "Annotation file in GFF3/GTF format"
-    rhelp = "Reference genome in fasta format to extract exonic regions from"
+    rhelp = "Name of MT reference sequence in annotations"
+    mhelp = "Maximum distance two hits can be in order to merge them together"
+    nhelp = "Minimum length a hit must be in order to be considered"
+    phelp = "Minimum percent identity a hit must be in order to be considered"
     ohelp = "Output name [optional]"
 
-    parser.add_argument("-t", "--targets", required=True, type=str, help=thelp)
-    parser.add_argument("-r", "--ref",     required=True, type=str, help=rhelp)
+    parser.add_argument("-b", "--blast",   required=True, type=str, help=bhelp)
+    parser.add_argument("-m", "--mt",      required=True, type=str, help=rhelp)
     parser.add_argument("-a", "--ann",     required=True, type=str, help=ahelp)
     parser.add_argument("-o", "--out",     type=str,      help=ohelp, default=outName)
+    parser.add_argument("-d", "--dist",    type=int,      help=mhelp, default=max_dist)
+    parser.add_argument("-p", "--percent", type=float,    help=phelp, default=min_percent)
+    parser.add_argument("-n", "--length",  type=int,      help=nhelp, default=min_bp)
 
     args = parser.parse_args()
-    target_file = args.targets
-    ref_fasta   = args.ref
+    blast_file  = args.blast
+    mt_id       = args.mt
     ann_file    = args.ann
     outName     = args.out
+    max_dist    = args.dist
+    min_percent = args.percent
+    min_bp      = args.length
 
-    assert os.path.isfile(target_file), f"Could not locate {target_file}"
-    assert os.path.isfile(ref_fasta), f"Could not locate {ref_fasta}"
+    assert os.path.isfile(blast_file), f"Could not locate {blast_file}"
     assert os.path.isfile(ann_file), f"Could not locate {ann_file}"
+    assert max_dist > 0, f"--dist must be >= 1"
+    assert (1.0 >= min_percent >= 0.0), f"--percent must be between 0 and 1.0"
+    assert min_bp > 0, "--length must be >= 1"
 
     return 0
 
-def get_targets() -> int:
-    """population the targets container"""
-
-    global target_file, targets
-
-    fh = gzip.open(target_file, "rt") if target_file.endswith(".gz") else open(target_file, 'r')
-
-    for line in fh:
-        if (len(line) == 0 or line[0] == '#'):
-            continue
-        line = line.strip()
-        targets.add(line)
-
-    fh.close()
-
-    if (len(targets) == 0):
-        msg = f"No target genes were provided in {target_file}"
-        sys.exit(msg)
-
-    else:
-        print("Loaded", len(targets), "target genes")
-
-    return 0
+def file_opener(infile: str) -> TextIO:
+    """helper func() to open file based on name extension"""
+    return gzip.open(infile, "rt") if infile.endswith(".gz") else open(infile, 'r')
 
 def get_gene_id(attrb: str) -> str:
     """return the gene_id for this record"""
@@ -165,198 +112,59 @@ def get_gene_id(attrb: str) -> str:
 
     return gene_id
 
-def make_attrb_map(attrb: str) -> dict[str, str]:
-    """return the attributes as key value pairs"""
-
-    map    = dict()
-    attrb  = attrb.strip(' "\n') # remove new line char
-    fields = attrb.split(';')
-
-    for field in fields:
-        field = field.strip(' "')
-        if (field == ''):
-            continue
-        idx = field.find(' ') # find index of first space
-        if (idx == -1 or idx == len(field) - 1):
-            idx = field.find('=')
-            if (idx == -1 or idx == len(field) - 1):
-                continue
-        key = field[:idx]
-        key = key.strip(' "')
-        val = field[idx + 1:]
-        val = val.strip(' "')
-        map[key] = val
-
-    return map
-
-def get_target_exons() -> int:
+def set_mt_neighborhood() -> int:
     """grab the transcripts ids for the target genes"""
 
-    global targets, ann_file, chroms, genes
+    global mt_id, ann_file
 
     # now to loop through and parse the annotation
-    fh      = gzip.open(ann_file, "rt") if ann_file.endswith(".gz") else open(ann_file, 'r')
-    lineNum = 0
-    count   = 0
+    fh       = file_opener(ann_file)
+    mt_genes = list()
+    target   = mt_id + '\t'
 
     for line in fh:
         lineNum += 1
-        if (len(line) == 0 or line[0] == '#'):
+        if (len(line) == 0 or line[0] == '#' or line[0] == '\n'):
             continue
 
+        if (line.startswith(target) == False):
+            continue
         fields = line.split('\t')
         feat   = fields[2].lower()
 
         if (feat == "gene"):
             gene_id = get_gene_id(fields[8])
-            if (gene_id == ''):
-                msg = f"Failed to find a gene_id/ID at line {lineNum} in {ann_file}"
-                sys.exit(msg)
-            if (gene_id in targets):
-                genes[gene_id] = Gene(gene_id, fields[0], fields[6])
-                chroms.add(fields[0])
-            continue
-
-        elif (feat != "exon"):
-            continue
-
-        attrbMap = make_attrb_map(fields[8])
-
-        if ("gene_id" not in attrbMap):
-            if ("ID" not in attrbMap):
-                msg = f"Failed to find a gene_id/ID at line {lineNum} in {ann_file}"
-                sys.exit(msg)
-            else:
-                gene_id = attrbMap["ID"]
-        else:
-            gene_id = attrbMap["gene_id"]
-
-        if (gene_id not in targets):
-            continue
-        
-        start   = int(fields[3])
-        end     = int(fields[4])
-        tran_id = ''
-        if ("transcript_id" in attrbMap):
-            tran_id = attrbMap["transcript_id"]
-            if ("transcript_version" in attrbMap):
-                tran_vs = attrbMap["transcript_version"]
-                tran_id = tran_id + '.' + tran_vs
-        if (tran_id == ''):
-            msg = f"Failed to find a transcript ID at line {lineNum} in {ann_file}"
-            sys.exit(msg)
-        genes[gene_id].add_transcript(tran_id, start, end)
-        count += 1
+            start   = int(fields[3])
+            end     = int(fields[4])
+            if (start > end):
+                start, end = end, start
+            mt_genes.append((gene_id, start, end))
             
     fh.close()
 
-    print(f"Loaded {len(genes)} genes from {ann_file}")
+    if (len(mt_genes) == 0):
+        sys.exit(f"No gene records found in {os.path.basename(ann_file)} for sequence ID: {mt_id}")
+
+    # fill in the neighborhood
+    global mt_neigborhood
+    mt_genes.sort(key=lambda x: (x[1], x[2]))
+
+    for i in range(len(mt_genes)):
+        mt_neigborhood[mt_genes[i][0]] = i
 
     return 0
 
-def get_header_id(header: str) -> str:
-    """return the first characters before any spacing"""
+def parse_blast() -> int:
+    """parse the blast output file to load the hits"""
 
-    id_ = ''
-    idx = header.find(' ')
+    global blast_file, min_bp, min_percent
 
-    if (idx == -1):
-        id_ = header[1:]
-    else:
-        id_ = header[1:idx]
+    fh      = file_opener(blast_file)
+    hit_map = defaultdict(list) # subject -> query, 
 
-    return id_
-
-def reverse_transcribe(seq: str) -> str:
-    """reverse transcribe a sequence"""
-
-    return seq.translate(_DNA_COMPLEMENT)[::-1]
-
-def make_sequences() -> int:
-    """extract the exonic sequences"""
-
-    global chroms, ref_fasta, outName, genes
-
-    # parse and process
-    fh      = gzip.open(ref_fasta, "rt") if ref_fasta.endswith(".gz") else open(ref_fasta, 'r')
-    outfh   = gzip.open(outName, "wt") if outName.endswith(".gz") else open(outName, 'w')
-    lineNum = 0
-    curRec  = ''
-    curSeq  = list()
-    count   = 0
-
-    for line in fh:
-
-        lineNum += 1
-
-        if (len(line) == 0 or line[0] == '#'):
-            continue
-        line = line.strip()
-
-        if (line[0] == '>'):
-            if (curRec == ''):
-                curRec = get_header_id(line)
-                if (curRec not in chroms):
-                    curRec = ''
-            else:
-                seq = ''.join(curSeq)
-                for gene_id, gene in genes.items():
-                    if (gene.chr != curRec):
-                        continue
-                    transcripts = gene.get_transcripts()
-                    for transcript in transcripts:
-                        header = '>' + gene_id + '_' + transcript.id + '\n'
-                        exons  = transcript.get_exons()
-                        eseq   = list()
-                        # exons are tuples of start:end positions
-                        for exon in exons:
-                            ex = seq[exon[0]:exon[1]]
-                            eseq.append(ex)
-                        Eseq = ''.join(eseq)
-                        if (gene.strand == '-'):
-                            Eseq = reverse_transcribe(Eseq)
-                        Eseq  = textwrap.fill(Eseq, width=60) + '\n'
-                        outfh.write(header)
-                        outfh.write(Eseq)
-                        count += 1
-
-                # update
-                curSeq.clear()
-                seq    = ''
-                curRec = get_header_id(line)
-                if (curRec not in chroms):
-                    curRec = ''
-
-        elif (curRec != ''):
-            curSeq.append(line)
 
     fh.close()
 
-    if (curRec != ''):
-        seq = ''.join(curSeq)
-        for gene_id, gene in genes.items():
-            if (gene.chr != curRec):
-                continue
-            transcripts = gene.get_transcripts()
-            for transcript in transcripts:
-                header = '>' + gene_id + '_' + transcript.id + '\n'
-                exons  = transcript.get_exons()
-                eseq   = list()
-                # exons are tuples of start:end positions
-                for exon in exons:
-                    ex = seq[exon[0]:exon[1]]
-                    eseq.append(ex)
-                Eseq = ''.join(eseq)
-                if (gene.strand == '-'):
-                    Eseq = reverse_transcribe(Eseq)
-                Eseq  = textwrap.fill(Eseq, width=60) + '\n'
-                outfh.write(header)
-                outfh.write(Eseq)
-                count += 1
-
-    outfh.close()
-
-    return 0
 
 def main() -> int:
     """entry point to this helper script"""    
@@ -364,15 +172,9 @@ def main() -> int:
     # retrieve the arguments
     get_arguments()
 
-    # load the target ids
-    get_targets()
+    # parse the annotation for the gene neighborhood
+    set_mt_neighborhood()
 
-    # parse the annotation for the genomic coordinates
-    get_target_exons()
-
-    # parse the reference genome 
-    make_sequences()
-    
     return 0
         
 if __name__ == '__main__':
