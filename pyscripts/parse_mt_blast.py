@@ -26,6 +26,19 @@ class Hit:
         self.qend   = qend
         self.sstart = sstart
         self.send   = send
+
+class Cluster:
+
+    __slots__ = ("id", "sstart", "send", "members")
+
+    def __init__(self, id_: int, hit: Hit) -> None:
+        self.id      = id_
+        self.sstart  = hit.sstart
+        self.send    = hit.send
+        self.members = [hit.query] # list[str]
+
+    def __len__(self):
+        return self.send - self.sstart + 1
     
 
 def get_arguments() -> int:
@@ -65,7 +78,7 @@ def get_arguments() -> int:
     assert os.path.isfile(blast_file), f"Could not locate {blast_file}"
     assert os.path.isfile(ann_file), f"Could not locate {ann_file}"
     assert max_dist > 0, f"--dist must be >= 1"
-    assert (1.0 >= min_percent >= 0.0), f"--percent must be between 0 and 1.0"
+    assert (100.0 >= min_percent >= 0.0), f"--percent must be between 0 and 100.0"
     assert min_bp > 0, "--length must be >= 1"
 
     return 0
@@ -123,7 +136,6 @@ def set_mt_neighborhood() -> int:
     target   = mt_id + '\t'
 
     for line in fh:
-        lineNum += 1
         if (len(line) == 0 or line[0] == '#' or line[0] == '\n'):
             continue
 
@@ -154,6 +166,39 @@ def set_mt_neighborhood() -> int:
 
     return 0
 
+def write_clusters(cluster_map: dict[str, list[Cluster]]) -> int:
+    """write the clusters to the output file"""
+
+    global outName
+
+    fh = gzip.open(outName, "wt") if outName.endswith(".gz") else open(outName, 'w')
+
+    fh.write("#Subject\tCluster.ID\tLength\tStart\tEnd\tQueries\n")
+
+    for subj, clusters in cluster_map.items():
+        for cluster in clusters:
+            mems = ','.join(cluster.members)
+            fh.write(f"{subj}\t{cluster.id}\t{len(cluster)}\t{cluster.sstart}\t{cluster.send}\t{mems}\n")
+
+    fh.close()
+
+    return 0
+
+def genes_adjacent(q1: str, q2: str, n: int) -> bool:
+    """helper function to determine if two queries are next to each other in the genome"""
+
+    global mt_neigborhood
+
+    idx1 = mt_neigborhood.get(q1, -1)
+    idx2 = mt_neigborhood.get(q2, -1)
+
+    if (idx1 == -1 or idx2 == -1):
+        return False # not in the neighborhood
+
+    dist = abs(idx1 - idx2)
+
+    return dist == 1 or (n > 2 and dist == n - 1) # wraps around
+
 def merge_hits(hit_map: dict[str, list[Hit]]) -> int:
     """merge the hits into one big hit depending on distance or neighorhood"""
 
@@ -161,22 +206,38 @@ def merge_hits(hit_map: dict[str, list[Hit]]) -> int:
 
     # first, sort the hits
     for hits in hit_map.values():
-        hits.sort(key= lambda hit: (hit.start, hit.end))
+        hits.sort(key= lambda hit: (hit.sstart, hit.send))
 
     # next cluster
     new_map = defaultdict(list)
+    n       = len(mt_neigborhood)
 
     for subj, hits in hit_map.items():
         if (len(hits) == 1):
-            new_map[subj].append(hits.pop())
+            new_map[subj].append(Cluster(0, hits.pop()))
             continue
+
         # add the first hit to start the chain
-        new_map[subj].append(hits[0])
+        cls_id = 0
+        new_map[subj].append(Cluster(cls_id, hits[0]))
+        
         for i in range(1, len(hits)):
-            prev = new_map[subj][-1]
+            cur  = new_map[subj][-1] # current cluster
             nxt  = hits[i]
-            
-    
+            dist = nxt.sstart - cur.send
+
+            if (dist <= max_dist or genes_adjacent(cur.members[-1], nxt.query, n)):
+                cur.members.append(nxt.query)
+                cur.send = max(cur.send, nxt.send)
+            else:
+                # create a new cluster
+                cls_id += 1
+                new_map[subj].append(Cluster(cls_id, nxt))
+
+    # write the results
+    write_clusters(new_map)
+
+    return 0
 
 def parse_blast() -> int:
     """parse the blast output file to load the hits"""
@@ -192,8 +253,8 @@ def parse_blast() -> int:
         fields  = line.split('\t')
         assert len(fields) == 12, f"Error: Expected 12 columns in blast file. Offending line: {line}"
         hit_len = int(fields[3])
-        hit_per = float(fields[2])
-        if (hit_len < min_bp or hit_per < min_percent):
+        hit_per = float(fields[2])                      # safety for self comparisons
+        if (hit_len < min_bp or hit_per < min_percent or (fields[0] == fields[1])):
             continue
         query  = fields[0]
         subj   = fields[1]
@@ -213,9 +274,10 @@ def parse_blast() -> int:
     if (len(hit_map) == 0):
         sys.exit(f"Error: No blast records obtained from {blast_file}")
 
-    # merge the hits
+    # merge & write the hits
     merge_hits(hit_map)
 
+    return 0
 
 def main() -> int:
     """entry point to this helper script"""    
@@ -225,6 +287,9 @@ def main() -> int:
 
     # parse the annotation for the gene neighborhood
     set_mt_neighborhood()
+
+    # now parse & merge
+    parse_blast()
 
     return 0
         
