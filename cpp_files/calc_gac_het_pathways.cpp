@@ -6,6 +6,7 @@
 #include <vector>
 #include <zlib.h>
 #include <iomanip>
+#include <random>
 #include <cmath>
 #include <utility>
 #include <algorithm>
@@ -20,16 +21,19 @@ using std::vector;
 using std::cerr;
 using std::cout;
 using std::stoi;
+using std::stoul;
 using std::sort;
 using std::erfc; // error func()
 using std::sqrt;
 using std::ceil;
 using std::pair;
+using std::mt19937_64;
 using std::lower_bound;
 using std::upper_bound;
 using std::unordered_map;
 using std::unordered_set;
 using std::setprecision;
+using std::uniform_int_distribution;
 
 //
 // Some custom code tailored towards cacluating average heterozygosity at
@@ -55,7 +59,7 @@ const uint   NBINS           = 10;         // callable-site bins for matching ra
 // for logging and writing
 
 const string POP_LABLES[3]    = {"Bear_Paw", "Paulina", "Barabara"};
-const string REGION_LABELS[7] = { "cds", "gene_body"};
+const string TYPE_LABELS[7] = { "cds", "gene_body"};
 
 enum SexInfo {
     Male   = 0,
@@ -289,7 +293,7 @@ public:
         return this->_cds_bases;
     }
 
-    uint region_length(uint gt) const {
+    uint type_length(uint gt) const {
         return gt == GeneSiteType::CDS ? this->_cds_bases : this->_tot_bases;
     }
 
@@ -1725,7 +1729,7 @@ gene_stats(vector<string> &chrom_order, unordered_map<string, Chrom> &genome,
         }
 
         if (called_vals.empty()){
-            cerr << "Error: no eligible genes for " << REGION_LABELS[gt] << ". Check the VCF & the -c / -b cut offs\n";
+            cerr << "Error: no eligible genes for " << TYPE_LABELS[gt] << ". Check the VCF & the -c / -b cut offs\n";
             exit(EXIT_FAILURE);
         }        
 
@@ -1746,7 +1750,7 @@ gene_stats(vector<string> &chrom_order, unordered_map<string, Chrom> &genome,
             }
         }
 
-        cerr << REGION_LABELS[gt] << ": " << neligible << " eligible protein-coding genes ("
+        cerr << TYPE_LABELS[gt] << ": " << neligible << " eligible protein-coding genes ("
              << nmito << " MitoCarta) with >= " << min_sites[gt]
              << " called sites per sample & >= 2/3 of the callable sample in each population\n";
     } // end of gt-loop
@@ -1754,6 +1758,63 @@ gene_stats(vector<string> &chrom_order, unordered_map<string, Chrom> &genome,
     return 0;
 }
 
+double
+pathway_excess(const vector<Gene*> &genes, uint gt, double ho[Pop::NPops]){
+
+    //
+    // pooled Ho per population (all het calls / all called genotypes over the
+    // genes & samples) & the Bear Paw excess over the higher of the other two
+    //
+
+    double het[Pop::NPops]    = {0.0};
+    double called[Pop::NPops] = {0.0};
+
+    for (uint i = 0; i < genes.size(); i++){
+        const GeneStat &st = genes[i]->stat[gt];
+        for (uint p = 0; p < Pop::NPops; p++){
+            het[p]    += st.pop_het[p];
+            called[p] += st.pop_called[p];
+        }
+    }
+    for (uint p = 0; p < Pop::NPops; p++){
+        ho[p] = called[p] > 0 ? het[p] / called[p] : 0.0;
+    }
+    double other = ho[Pop::PAULINA] > ho[Pop::BARABARA] ? ho[Pop::PAULINA] : ho[Pop::BARABARA];
+
+    return ho[Pop::BEAR_PAW] - other;
+}
+
+int
+draw_matched(const vector<Gene*> &genes, uint gt, const vector<vector<Gene*>> &pool_bins,
+             const vector<Gene*> &pool_all, std::mt19937_64 &rng, vector<Gene*> &draw){
+    //
+    // select one random gene set that matches the size of genes
+    // for each pathway gene, select a different random gene from
+    // a bin with similar callable-sites (counts)
+    //
+
+    draw.clear();
+    unordered_set<Gene*> used;
+
+    for (uint i = 0; i < genes.size(); i++){
+        uint b = genes[i]->stat[gt].bin; // bin must have at least 5 genes
+        const vector<Gene*> &pool = pool_bins[b].size() >= 5 ? pool_bins[b] : pool_all; // must be const
+        uniform_int_distribution<size_t> pick(0, pool.size() - 1);
+
+        Gene *gene = pool[pick(rng)];
+        uint tries = 0;
+        // try to get 50 un-used genes
+        while (used.count(gene) > 0 && tries < 50){
+            gene = pool[pick(rng)];
+            tries++;
+        }
+        used.insert(gene);
+        draw.push_back(gene);
+
+    }
+
+    return 0;
+}
 
 int
 write_sample_table(const string &path, const vector<Sample*> &samples){
@@ -1887,7 +1948,6 @@ write_gene_table(const string &path, vector<string> &chrom_order, const vector<S
     return 0;
 }
 
-
 int
 clean_up(vector<Sample*> &samples, unordered_map<string, Chrom> &genome){
     // helper func() to free the mem to the pointers
@@ -1905,32 +1965,40 @@ clean_up(vector<Sample*> &samples, unordered_map<string, Chrom> &genome){
 
 void
 help(){
-    cerr << "Usage: ./calc_gac_het -v sites.vcf.gz -a ann.gtf.gz -s pop_map.tsv -g mitocarta_genes.txt [options]\n"
+    cerr << "Usage: ./calc_gac_het_pathways -v sites.vcf.gz -a ann.gtf.gz -p pop_map.tsv -m gene_symbols.txt -w pathways.tsv [options]\n"
          << "\n"
          << "Required:\n"
          << "  -v  all-sites VCF (invariant + biallelic SNP records), prefiltered, optionally gzipped\n"
-         << "  -a  GTF annotation with gene & exon records\n"
+         << "  -a  GTF annotation with gene & CDS records\n"
          << "  -p  population map: [sample][ENA|TNP][M|F], tab-delimited\n"
-         << "  -m  mitocarta gene_ids, one per line\n"
+         << "  -m  MitoCarta orthologs: [stickleback gene_id][human symbol], tab-delimited\n"
+         << "  -w  MitoPathways table: [MitoPathway][MitoPathways Hierarchy][Genes]\n"
          << "\n"
          << "Optional:\n"
-         << "  -o  output prefix [default: gac_het]\n"
+         << "  -o  output prefix [default: gac_het_pathways]\n"
+         << "  -c  min called sites per sample (mean) for a gene's CDS [default: 100]\n"
+         << "  -b  min called sites per sample (mean) for a gene body [default: 500]\n"
+         << "  -g  min eligible genes for a pathway to be tested [default: 10]\n"
+         << "  -n  random gene sets per null distribution [default: 10000]\n"
+         << "  -x  random seed [default: 1234]\n"
          << "  -h  this message\n"
          << "\n"
          << "Outputs:\n"
-         << "  <prefix>.samples.tsv  per-sample observed heterozygosity per region class\n"
-         << "  <prefix>.pops.tsv     per-population (all / M / F) mean He per region class\n"
-         << "  <prefix>.genes.tsv    per-gene per-sample counts & per-population He\n";
+         << "  <prefix>.pathways.tsv   every pathway, CDS & gene body: Ho per population, Bear Paw excess,\n"
+         << "                          matched-null p & BH q (within each pathway level)\n"
+         << "  <prefix>.gene_hits.tsv  only MitoCarta genes with higher Ho in Bear Paw than both populations\n";
     exit(1);
 }
 
-
 int main(int argc, char *argv[]){
 
-    string vcf, ann, gene_file, arg, pop_file, prefix = "gac_het";
+    string vcf, ann, sym_file, path_file, pop_file, arg, prefix = "gac_het_pathways";
+    uint   min_sites[GeneSiteType::NGTypes] = {100, 500};
+    uint   min_genes = 10, ndraws = 10000;
+    ulong  seed      = 1234;
     
-    // expect at least a 4 arguments
-    if (argc < 8){
+    // expect at least a 5 arguments
+    if (argc < 11){
         help();
     }
 
@@ -1950,61 +2018,91 @@ int main(int argc, char *argv[]){
         else if (arg == "-a"){
             ann = argv[++i];
         }
+        else if (arg == "-p"){
+            pop_file = argv[++i];
+        }
         else if (arg == "-m"){
-            gene_file = argv[++i];
+            sym_file = argv[++i];
+        }
+        else if (arg == "-w"){
+            path_file = argv[++i];
         }
         else if (arg == "-o"){
             prefix = argv[++i];
         }
-        else if (arg == "-p"){
-            pop_file = argv[++i];
+        else if (arg == "-c"){
+            min_sites[GeneSiteType::CDS] = (uint)stoi(argv[++i]);
+        }
+        else if (arg == "-b"){
+            min_sites[GeneSiteType::BODY] = (uint)stoi(argv[++i]);
+        }
+        else if (arg == "-g"){
+            min_genes = (uint)stoi(argv[++i]);
+        }
+        else if (arg == "-n"){
+            ndraws = (uint)stoi(argv[++i]);
+        }
+        else if (arg == "-x"){
+            seed = std::stoul(argv[++i]);
+        }
+        else {
+            cerr << "Error: unknown option " << arg << '\n';
+            help();
         }
     }
-    
-    if (vcf.empty() || ann.empty() || pop_file.empty() || gene_file.empty()){
-        cerr << "Error: -v, -a, -s and -m are all required\n";
+
+    if (vcf.empty() || ann.empty() || pop_file.empty() || sym_file.empty() || path_file.empty()){
+        cerr << "Error: -v, -a, -p, -m and -w are all required\n";
         help();
+    }
+    if (ndraws == 0 || min_genes < 2){
+        cerr << "Error: -n must be above 0 & -g at least 2\n";
+        exit(EXIT_FAILURE);
     }
 
     // ensure the necessary input files exist
-    const string inputs[4] = {vcf, ann, pop_file, gene_file};
-
-    for (uint i = 0; i < 4; i++){
+    const string inputs[5] = {vcf, ann, pop_file, sym_file, path_file};
+    for (uint i = 0; i < 5; i++){
         if (!file_exists(inputs[i])){
             cerr << "Unable to find " << inputs[i] << '\n';
             exit(1);
-        } 
+        }
     }
 
     //
-    // get the samples
+    // samples, MitoCarta genes & pathways
     //
     vector<Sample*> samples;
     unordered_map<string, uint> sample_index;
     parse_popmap(pop_file, samples, sample_index);
 
-    //
-    // load the mitocarta genes
-    //
-    unordered_set<string> target_genes;
-    load_target_genes(gene_file, target_genes);
+    unordered_map<string, string> id_to_symbol;
+    unordered_map<string, vector<string>> symbol_to_ids;
+    load_gene_symbols(sym_file, id_to_symbol, symbol_to_ids);
 
-    //
-    // load all the gene objects
+    vector<Pathway> pathways;
+    load_pathways(path_file, pathways, symbol_to_ids);
+
+   //
+    // genes & the vcf
     //
     unordered_map<string, Chrom> genome;
+    unordered_map<string, Gene*> gene_lookup;
     vector<string> chrom_order;
-    const uint nsamples = samples.size();
-    parse_annotation(ann, genome, target_genes, nsamples, chrom_order);
-    
-    // parse the vcf file
-    PopTally pop_tally[SiteType::NTypes][Pop::NPops][SexInfo::NCateg];
-    parse_vcf(vcf, samples, sample_index, genome, pop_tally);
+    parse_annotation(ann, genome, id_to_symbol, samples.size(), chrom_order, gene_lookup);
+    link_pathways(path_file, pathways, symbol_to_ids, gene_lookup);
 
-    // write output files
-    write_sample_table(prefix + ".samples.tsv", samples);
-    write_pop_table(prefix + ".pops.tsv", samples, pop_tally);
-    write_gene_table(prefix + ".genes.tsv", chrom_order, samples, genome);
+    parse_vcf(vcf, samples, sample_index, genome);
+
+    //
+    // statistics & output
+    //
+    vector<Gene*> all_genes;
+    gene_stats(chrom_order, genome, samples, min_sites, all_genes);
+    pathway_stats(prefix + ".pathways.tsv", pathways, all_genes, samples, min_genes, ndraws, seed);
+    write_gene_hits(prefix + ".gene_hits.tsv", all_genes);
+
+    clean_up(samples, genome);
 
     // clean up
     clean_up(samples, genome);
