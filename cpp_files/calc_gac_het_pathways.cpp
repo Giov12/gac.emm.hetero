@@ -57,8 +57,6 @@ const uint   PAR_END         = 2500000;    // end of the pseudoautosomal region 
 const uint   NBINS           = 10;         // callable-site bins for matching randomly selected genes
 
 // for logging and writing
-
-const string POP_LABLES[3]    = {"Bear_Paw", "Paulina", "Barabara"};
 const string TYPE_LABELS[7] = { "cds", "gene_body"};
 
 enum SexInfo {
@@ -125,6 +123,30 @@ struct GeneStat {
     
 };
 
+//
+// container for holding each output row's data
+//
+struct Row {
+    uint pw;
+    uint gt;
+    uint neligible;
+    uint             n_bp_higher = 0;
+    bool                  tested = false;
+    double                excess = 0.0;
+    double           excess_drop = 0.0;
+    double              p_genome = 1.0;
+    double              q_genome = 1.0;
+    double                p_mito = 1.0;
+    double                q_mito = 1.0;
+    double             p_paulina = 1.0;
+    double            p_barabara = 1.0;
+    double                p_drop = 1.0;
+    double        null_mito_mean = 0.0;
+    double      null_genome_mean = 0.0;
+    double sample_ho[Pop::NPops] = {0.0};
+    double pooled_ho[Pop::NPops] = {0.0};
+    string top_genes;
+};
 
 class Sample {
 private:
@@ -486,7 +508,7 @@ strip(const string &str){
     while (a < b && (str[a] == ' ' || str[a] == '\t' || str[a] == '"')){
         a++;
     }
-    while (b > a && (str[b] == ' ' || str[b] == '\t' || str[b] == '"')){
+    while (b > a && (str[b - 1] == ' ' || str[b - 1] == '\t' || str[b - 1] == '"')){
         b--;
     }
     return str.substr(a, b - a);
@@ -509,6 +531,7 @@ parse_popmap(const string &pop_file, vector<Sample*> &samples, unordered_map<str
 
     string line, sample_id;
     vector<string> parts;
+    uint other = 0;
     char sex;
 
     while (getline(fh, line)){
@@ -554,10 +577,8 @@ parse_popmap(const string &pop_file, vector<Sample*> &samples, unordered_map<str
             pop = Pop::BARABARA;
         }
         else {
-            cerr << "Error: This code is hard coded to only work with "
-                 << "Bear paw, Paulina, and Barabara stickleback samples. Found "
-                 << sample_id << " with no recognized prefix in popmap\n";
-            exit(EXIT_FAILURE);
+            other++;
+            continue;
         }
 
         SexInfo s = sex == 'M' ? SexInfo::Male : SexInfo::Female;
@@ -573,7 +594,23 @@ parse_popmap(const string &pop_file, vector<Sample*> &samples, unordered_map<str
         exit(EXIT_FAILURE);
     }
 
-    cerr << "Loaded " << samples.size() << " samples from " << pop_file << '\n';
+
+    const string pop_labels[3] = {"Bear_Paw", "Paulina", "Barabara"};
+    uint counts[Pop::NPops]    = {0};
+    for (uint s = 0; s < samples.size(); s++){
+        counts[samples[s]->pop()]++;
+    }
+
+    cerr << "Loaded " << samples.size() << " samples from " << pop_file
+         << " (Bear_Paw " << counts[Pop::BEAR_PAW] << ", Paulina " << counts[Pop::PAULINA]
+         << ", Barabara " << counts[Pop::BARABARA] << "; " << other << " other samples ignored)\n";
+
+    for (uint p = 0; p < Pop::NPops; p++){
+        if (counts[p] < 2){
+            cerr << "Error: need at least 2 samples in " << pop_labels[p] << '\n';
+            exit(EXIT_FAILURE);
+        }
+    }
 
     return 0;
 
@@ -811,7 +848,6 @@ link_pathways(const string &path_file, vector<Pathway> &pathways,
 
             if (!symbol.empty() && seen.count(symbol) == 0){
                 seen.insert(symbol);
-                pw.nsymbols++;
                 auto itr = symbol_to_ids.find(symbol);
                 if (itr != symbol_to_ids.end()){
                     for (uint j = 0; j < itr->second.size(); j++){
@@ -1012,14 +1048,15 @@ parse_annotation(const string &ann, unordered_map<string, Chrom> &genome,
 
         for (auto jtr = genes.begin(); jtr != genes.end(); jtr++){
             if (!jtr->second->is_coding()){
-                mito_noncoding += g->is_mitocarta() ? 1 : 0;
-                delete g; // skip non-coding genes
+                mito_noncoding += jtr->second->is_mitocarta() ? 1 : 0;
+                delete jtr->second; // skip non-coding genes
                 continue; // skip non-coding genes
             }
             jtr->second->resolve_cds(); // collapse & merge cds
             jtr->second->init_counters(nsamples);
             chrom_genes.push_back(jtr->second);
-            mito_kept += g->is_mitocarta() ? 1 : 0;
+            gene_map[jtr->first] = jtr->second;
+            mito_kept += jtr->second->is_mitocarta() ? 1 : 0;
             total++;
         }
 
@@ -1738,8 +1775,8 @@ gene_stats(vector<string> &chrom_order, unordered_map<string, Chrom> &genome,
         vector<double> edges;
 
         const uint nbins = called_vals.size();
-        for (uint b = 1; b < nbins; b++){
-            edges.push_back(called_vals[(nbins * b) / nbins]);
+        for (uint b = 1; b < NBINS; b++){
+            edges.push_back(called_vals[(nbins * b) / NBINS]);
         }
 
         for (uint i = 0; i < all_genes.size(); i++){
@@ -1817,132 +1854,335 @@ draw_matched(const vector<Gene*> &genes, uint gt, const vector<vector<Gene*>> &p
 }
 
 int
-write_sample_table(const string &path, const vector<Sample*> &samples){
-
+pathway_stats(vector<Pathway> &pathways, vector<Gene*> &all_genes, const vector<Sample*> &samples, 
+              vector<Row> &rows, uint min_genes, uint ndraws, ulong seed){
     //
-    // one row per individual: observed heterozygosity (het calls / called sites)
-    // for every type of site. Counts are kept so ratios can be re-derived
+    // examine heterozygosity at each pathway and write the results
     //
 
-    ofstream fh;
-    open_out(path, fh);
+    const uint nsamples = samples.size();
+    mt19937_64 rng(seed);
+   
+    for (uint gt = 0; gt < GeneSiteType::NGTypes; gt++){
 
-    fh << "#sample\tmtType\tsex\tpopulations";
-    for (uint t = 0; t < SiteType::NTypes; t++){
-        fh << '\t' << REGION_LABELS[t] << "_het"
-           << '\t' << REGION_LABELS[t] << "_called"
-           << '\t' << REGION_LABELS[t] << "_het_rate";
-    }
-    fh << '\n';
+        //
+        // create some bins of random genes to pool from
+        //
+        vector<vector<Gene*>> genome_bins(NBINS);
+        vector<vector<Gene*>> mito_bins(NBINS);
+        vector<Gene*> genome_all;
+        vector<Gene*> mito_all;
 
-    for (uint s = 0; s < samples.size(); s++){
-        const Sample *sample = samples[s];
-
-        fh << sample->id;
-
-        if (sample->mt() == mtType::ENA){
-            fh << "\tENA";
-        }
-        else {
-            fh << "\tTNP";
-        }
-
-        if (sample->sex() == SexInfo::Male){
-            fh << "\tM\t";
-        }
-        else {
-            fh << "\tF\t";
-        }
-
-        for (uint i = 0; i < sample->pops.size(); i++){
-            if (i > 0){
-                fh << ',';
+        for (uint i = 0; i < all_genes.size(); i++){
+            Gene *gene = all_genes[i];
+            if (!gene->stat[gt].eligible){
+                continue;
             }
-            fh << POP_LABLES[sample->pops[i]];
+            if (gene->is_mitocarta()){
+                mito_bins[gene->stat[gt].bin].push_back(gene);
+                mito_all.push_back(gene);
+            }
+            else {
+                genome_bins[gene->stat[gt].bin].push_back(gene);
+                genome_all.push_back(gene);
+            }
         }
 
-        for (uint t = 0; t < SiteType::NTypes; t++){
-            fh << '\t' << sample->het[t] << '\t' << sample->called[t] << '\t';
-            write_mean(fh, (double)sample->het[t], sample->called[t]);
+        uint ntested = 0; // for logging
+
+        for (uint p = 0; p < pathways.size(); p++){
+            Pathway &pw = pathways[p];
+            Row row;
+            row.pw = p;
+            row.gt = gt;
+
+            // eligible genes
+            vector<Gene*> genes;
+            unordered_set<Gene*> seen;
+            for (uint i = 0; i < pw.genes.size(); i++){
+                Gene *gene = pw.genes[i];
+                if (gene->stat[gt].eligible && seen.count(gene) == 0){
+                    seen.insert(gene);
+                    genes.push_back(gene);
+                }
+            }
+            row.neligible = genes.size();
+
+            if (genes.size() < min_genes || genome_all.size() < genes.size() || mito_all.size() < genes.size()){
+                rows.push_back(row);
+                continue;
+            }
+            row.tested = true;
+            ntested++;
+
+            //
+            // test each sample individually
+            //
+            vector<double> ho[Pop::NPops];
+            for (uint s = 0; s < nsamples; s++){
+                double    het = 0.0;
+                double called = 0.0;
+                for (uint i = 0; i < genes.size(); i++){
+                    het    += genes[i]->het[s * GeneSiteType::NGTypes + gt];
+                    called += genes[i]->called[s * GeneSiteType::NGTypes + gt];
+                }
+                if (called > 0){
+                    ho[samples[s]->pop()].push_back(het / called);
+                }
+            }
+
+            //
+            // get pop average
+            //
+            for (uint i = 0; i < Pop::NPops; i++){
+                double sum = 0.0;
+                for (uint j = 0; j < ho[i].size(); j++){
+                    sum += ho[i][j];
+                }
+                row.sample_ho[i] = ho[i].empty() ? 0.0 : sum / (double)ho[i].size();
+            }
+
+            //
+            // test it across the other two populations
+            //
+            row.p_paulina  = mann_whitney_greater(ho[Pop::BEAR_PAW], ho[Pop::PAULINA]);
+            row.p_barabara = mann_whitney_greater(ho[Pop::BEAR_PAW], ho[Pop::BARABARA]);
+
+            //
+            // rank the genes to see where the elevated levels are coming from
+            //
+            vector<Gene*> ranked = genes;
+            sort(ranked.begin(), ranked.end(), [gt](const Gene *a, const Gene *b){
+                return a->stat[gt].delta > b->stat[gt].delta;
+            });
+            for (uint i = 0; i < ranked.size(); i++){
+                if (ranked[i]->stat[gt].delta > 0){
+                    row.n_bp_higher++;
+                }
+            }
+
+            //
+            // get the top 5 genes that have more heterozygous sites in bear paw
+            // compared to the other two
+            //
+            std::ostringstream top;
+            top << setprecision(3);
+            for (uint i = 0; i < ranked.size() && i < 5; i++){
+                if (i > 0){
+                    top << ',';
+                }
+                top << ranked[i]->label() << ':' << ranked[i]->stat[gt].delta;
+            }
+            row.top_genes = top.str();
+
+            //
+            // determine if the signal is driven by the top genes or overall genes
+            //
+            vector<Gene*> dropped(ranked.begin() + 1, ranked.end());
+            double tmp[Pop::NPops];
+            row.excess      = pathway_excess(genes, gt, row.pooled_ho);
+            row.excess_drop = pathway_excess(dropped, gt, tmp);
+
+            //
+            // test against a randomly selected background
+            //
+            vector<Gene*> draw;
+            uint     ge_gnm = 0;
+            uint    ge_mito = 0;
+            uint    ge_drop = 0;
+            double  sum_gnm = 0.0;
+            double sum_mito = 0.0;
+
+            for (uint d = 0; d < ndraws; d++){
+                draw_matched(genes, gt, genome_bins, genome_all, rng, draw);
+                double e = pathway_excess(draw, gt, tmp);
+                sum_gnm += e;
+                ge_gnm  += e >= row.excess ? 1 : 0;
+
+                draw_matched(genes, gt, mito_bins, mito_all, rng, draw);
+                e         = pathway_excess(draw, gt, tmp);
+                sum_mito += e;
+                ge_mito  += e >= row.excess ? 1 : 0;
+
+                draw_matched(dropped, gt, genome_bins, genome_all, rng, draw);
+                e        = pathway_excess(draw, gt, tmp);
+                ge_drop += e >= row.excess_drop ? 1 : 0;
+            }
+
+            row.null_genome_mean = sum_gnm  / ndraws;
+            row.null_mito_mean   = sum_mito / ndraws;
+            row.p_genome         = (ge_gnm + 1.0)   / (ndraws + 1.0);
+            row.p_mito           = (ge_mito + 1.0)  / (ndraws + 1.0);
+            row.p_drop           = (ge_drop + 1.0)  / (ndraws + 1.0);
+            rows.push_back(row);
+        } // end of p
+
+        cerr << TYPE_LABELS[gt] << ": " << ntested << " pathways with >= " << min_genes
+             << " eligible genes tested against " << ndraws << " matched random gene sets\n";
+    } // end of gt
+
+    //
+    // correct for multiple testing with each type & pathway level
+    //
+
+    for (uint gt = 0; gt < GeneSiteType::NGTypes; gt++){
+        for (uint level = 1; level < 16; level++){
+            vector<double> pg, pm, qg, qm; // p & q values for genome & mito
+            vector<uint>   idx;
+            for (uint r = 0; r < rows.size(); r++){
+                if (rows[r].gt == gt && rows[r].tested && pathways[rows[r].pw].level == level){
+                    pg.push_back(rows[r].p_genome);
+                    pm.push_back(rows[r].p_mito);
+                    idx.push_back(r);
+                }
+            }
+            benjamini_hochberg(pg, qg);
+            benjamini_hochberg(pm, qm);
+            for (uint i = 0; i < idx.size(); i++){
+                rows[idx[i]].q_genome = qg[i];
+                rows[idx[i]].q_mito   = qm[i];
+            }
         }
-        fh << '\n';
     }
 
-    fh.close();
     return 0;
 }
 
 int
-write_gene_table(const string &path, vector<string> &chrom_order, const vector<Sample*> &samples,
-                unordered_map<string, Chrom> &genome){
-
+write_rows(const string &outname, vector<Row> &rows, vector<Pathway> &pathways){
     //
-    // one row per protein-coding gene: per-sample het & called counts and
-    // per-population He for the exons & the whole gene body. Counts are
-    // kept (not rates) so genes can be summed for any downstream gene set,
-    // e.g. random gene sets matched for length as a null
+    // helper function to write each row
     //
 
-    ofstream fh;
-    open_out(path, fh);
-
-    const string GENE_REGION_LABELS[GeneSiteType::NGTypes] = {"exon", "genic"};
-
-    fh << "#gene_id\tgene_name\tchrom\tstart\tend\tin_set\texon_bp\tgene_bp";
-    for (uint s = 0; s < samples.size(); s++){
-        for (uint gr = 0; gr < GeneSiteType::NGTypes; gr++){
-            fh << '\t' << samples[s]->id << '.' << GENE_REGION_LABELS[gr] << ".het"
-               << '\t' << samples[s]->id << '.' << GENE_REGION_LABELS[gr] << ".called";
-        }
+    ofstream fh(outname);
+    if (!fh.is_open()){
+        cerr << "Error: Unable to write " << outname << '\n';
+        exit(1);
     }
+    fh << setprecision(6);
 
-    for (uint p = 0; p < Pop::NPops; p++){
-        for (uint x = 0; x < SexInfo::NCateg; x++){
-            for (uint gr = 0; gr < GeneSiteType::NGTypes; gr++){
-                string col = POP_LABLES[p] + '.' + SEX_LABELS[x] + '.' + GENE_REGION_LABELS[gr];
-                fh << '\t' << col << ".He" << '\t' << col << ".sites";
+    fh << "#Type\tlevel\tpathway\thierarchy\tn_symbols\tn_genes\tn_eligible\tstatus"
+       << "\tHo_Bear_Paw\tHo_Paulina\tHo_Barabara"
+       << "\tpooled_Ho_Bear_Paw\tpooled_Ho_Paulina\tpooled_Ho_Barabara"
+       << "\tbp_excess\tnull_genome_mean\tp_genome\tq_genome\tnull_mito_mean\tp_mito\tq_mito"
+       << "\tp_sample_vs_Paulina\tp_sample_vs_Barabara\tn_genes_bp_higher\ttop_genes"
+       << "\tbp_excess_drop_top\tp_genome_drop_top\n";
+
+    for (uint gt = 0; gt < GeneSiteType::NGTypes; gt++){
+        for (uint r = 0; r < rows.size(); r++){
+            const Row &row = rows[r];
+            if (row.gt != gt){
+                continue;
             }
-        }
-    }
-    fh << '\n';
+            const Pathway &pw = pathways[row.pw];
 
-    for (uint i = 0; i < chrom_order.size(); i++){
+            // distinct genes for the n_genes column
+            unordered_set<Gene*> uniq(pw.genes.begin(), pw.genes.end());
 
-        vector<Gene*> &genes = genome[chrom_order[i]].genes;
+            fh << TYPE_LABELS[gt]      << '\t' << pw.level    << '\t' << pw.name        
+               << '\t' << pw.hierarchy << '\t' << pw.nsymbols << '\t' << uniq.size() 
+               << '\t' << row.neligible;
 
-        for (uint j = 0; j < genes.size(); j++){
-            Gene *g = genes[j];
-
-            fh << g->id << '\t' << g->name << '\t' << g->chrom << '\t' << g->start << '\t' << g->end;
-        
-            if (g->is_mitocarta()){
-                fh << "\t1";
-            }
-            else {
-                fh << "\t0";
-            }
-            fh << '\t' << g->exonic_length() << '\t' << g->end - g->start + 1;
-
-            for (uint s = 0; s < samples.size(); s++){
-                for (uint gr = 0; gr < GeneSiteType::NGTypes; gr++){
-                    fh << '\t' << g->het[s * GeneSiteType::NGTypes + gr]
-                       << '\t' << g->called[s * GeneSiteType::NGTypes + gr];
+            if (!row.tested){
+                fh << "\ttoo_few_genes"; // fill the rest of the rows
+                for (uint k = 0; k < 18; k++){
+                    fh << "\tNA";
                 }
+                fh << "\tNA\n";
+                continue;
             }
+
+            fh << "\ttested";
+            for (uint p = 0; p < Pop::NPops; p++){
+                fh << '\t' << row.sample_ho[p];
+            }
+            for (uint p = 0; p < Pop::NPops; p++){
+                fh << '\t' << row.pooled_ho[p];
+            }
+            fh << '\t' << row.excess
+               << '\t' << row.null_genome_mean << '\t' << row.p_genome << '\t' << row.q_genome
+               << '\t' << row.null_mito_mean   << '\t' << row.p_mito   << '\t' << row.q_mito
+               << '\t' << row.p_paulina        << '\t' << row.p_barabara
+               << '\t' << row.n_bp_higher      << '\t' << row.top_genes
+               << '\t' << row.excess_drop      << '\t' << row.p_drop 
+               << '\n';
+        } // end of r
+    } // end of gt
+
+    fh.close();
+
+    return 0;
+}
+
+int
+write_gene_hits(const string &path, vector<Gene*> &all_genes){
+
+    //
+    // only the MitoCarta genes where Bear Paw is higher than both populations
+    //
+
+    //
+    // create some constants for filtering
+    //
+    const uint   MIN_BP_HET = 3;          // Bear Paw het calls (summed over fish) for a gene hit
+    const double Q_CUT      = 0.05;       // BH cut off for gene hits
+    const double GENOME_TOP = 0.05;       // gene hit must be in the top 5% of Bear Paw excess genome-wide
+
+    ofstream fh(path);
+    if (!fh.is_open()){
+        cerr << "Error: Unable to write " << path << '\n';
+        exit(1);
+    }
+    fh << setprecision(6);
+
+    fh << "#Type\tgene_id\tsymbol\tchrom\tstart\tend\ttype_bp\tmean_called_per_sample"
+       << "\tHo_Bear_Paw\tHo_Paulina\tHo_Barabara\tbp_excess\tgenome_rank"
+       << "\tp_vs_Paulina\tp_vs_Barabara\tp\tq\tbp_het_calls\tpathways\n";
+
+    for (uint gt = 0; gt < GeneSiteType::NGTypes; gt++){
+        uint tested = 0;
+        uint   hits = 0;
+        for (uint i = 0; i < all_genes.size(); i++){
+            Gene         *gene = all_genes[i];
+            const GeneStat &st = gene->stat[gt];
+            if (!gene->is_mitocarta() || !st.eligible){
+                continue;
+            }
+            tested++;
+
+            if (st.delta <= 0 || st.q >= Q_CUT || st.genome_rank > GENOME_TOP ||
+                st.pop_het[Pop::BEAR_PAW] < MIN_BP_HET){
+                continue;
+            }
+            hits++;
+
+            fh << TYPE_LABELS[gt]     << '\t' << gene->id  << '\t' << gene->label() << '\t' << gene->chrom
+               << '\t' << gene->start << '\t' << gene->end << '\t' << gene->type_length(gt)
+               << '\t' << st.mean_called;
 
             for (uint p = 0; p < Pop::NPops; p++){
-                for (uint x = 0; x < SexInfo::NCateg; x++){
-                    for (uint gr = 0; gr < GeneSiteType::NGTypes; gr++){
-                        const PopTally &t = g->pop_tally[(gr * Pop::NPops + p) * SexInfo::NCateg + x];
-                        fh << '\t';
-                        write_mean(fh, t.he_sum, t.sites);
-                        fh << '\t' << t.sites;
-                    }
+                fh << '\t' << st.ho[p];
+            }
+
+            fh << '\t' << st.delta      << '\t' << st.genome_rank << '\t' << st.p_paulina 
+               << '\t' << st.p_barabara << '\t' << st.p           << '\t' << st.q
+               << '\t' << st.pop_het[Pop::BEAR_PAW]               << '\t';
+
+            if (gene->pathways.empty()){
+                fh << "NA";
+            }
+            for (uint k = 0; k < gene->pathways.size(); k++){
+                if (k > 0){
+                    fh << " | ";
                 }
+                fh << gene->pathways[k];
             }
             fh << '\n';
-        } // end of j
-    } // end of i
+        }
+        cerr << TYPE_LABELS[gt] << ": " << hits << " of " << tested
+             << " eligible MitoCarta genes have higher Ho in Bear Paw than both populations"
+             << " (q < " << Q_CUT << ", top " << GENOME_TOP * 100 << "% genome-wide)\n";
+    }
 
     fh.close();
     return 0;
@@ -1979,7 +2219,7 @@ help(){
          << "  -c  min called sites per sample (mean) for a gene's CDS [default: 100]\n"
          << "  -b  min called sites per sample (mean) for a gene body [default: 500]\n"
          << "  -g  min eligible genes for a pathway to be tested [default: 10]\n"
-         << "  -n  random gene sets per null distribution [default: 10000]\n"
+         << "  -n  random gene sets drawn for each p-value calculation (genome-wide & mitocarta-wide) [default: 10000]\n"
          << "  -x  random seed [default: 1234]\n"
          << "  -h  this message\n"
          << "\n"
@@ -2098,11 +2338,11 @@ int main(int argc, char *argv[]){
     // statistics & output
     //
     vector<Gene*> all_genes;
+    vector<Row>   rows;
     gene_stats(chrom_order, genome, samples, min_sites, all_genes);
-    pathway_stats(prefix + ".pathways.tsv", pathways, all_genes, samples, min_genes, ndraws, seed);
+    pathway_stats(pathways, all_genes, samples, rows, min_genes, ndraws, seed);
+    write_rows(prefix + ".pathways.tsv", rows, pathways);
     write_gene_hits(prefix + ".gene_hits.tsv", all_genes);
-
-    clean_up(samples, genome);
 
     // clean up
     clean_up(samples, genome);
