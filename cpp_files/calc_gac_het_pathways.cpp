@@ -2189,6 +2189,129 @@ write_gene_hits(const string &path, vector<Gene*> &all_genes){
 }
 
 int
+write_sample_ho(const string &filename, vector<Gene*> &all_genes, const vector<Sample*> &samples){
+
+    //
+    // per sample Ho for every MitoCarta gene (CDS & gene body)
+    // for later visualization via box plots
+    //
+
+    ofstream fh(filename);
+    if (!fh.is_open()){
+        cerr << "Error: Unable to write " << filename << '\n';
+        exit(1);
+    }
+    const string pop_labels[3] = {"Bear_Paw", "Paulina", "Barabara"};
+
+    fh << setprecision(6);
+    fh << "#Type\tgene_id\tsymbol\tchrom\tstart\tend\ttype_bp\teligible"
+       << "\tsample\tpop\tsex\thet\tcalled\tHo\n";
+
+    const uint nsamples = samples.size();
+    ulong nrows = 0;
+    uint ngenes = 0;
+
+    for (uint gt = 0; gt < GeneSiteType::NGTypes; gt++){
+        for (uint i = 0; i < all_genes.size(); i++){
+            Gene *gene = all_genes[i];
+            if (!gene->is_mitocarta()){
+                continue;
+            }
+            ngenes += gt == GeneSiteType::CDS ? 1 : 0;
+
+            for (uint s = 0; s < nsamples; s++){
+                ulong het    = gene->het[s * GeneSiteType::NGTypes + gt];
+                ulong called = gene->called[s * GeneSiteType::NGTypes + gt];
+
+                fh << TYPE_LABELS[gt]     << '\t' << gene->id  << '\t' << gene->label() << '\t' << gene->chrom
+                   << '\t' << gene->start << '\t' << gene->end << '\t' << gene->type_length(gt)
+                   << '\t' << (gene->stat[gt].eligible ? "yes" : "no")
+                   << '\t' << samples[s]->id << '\t' << pop_labels[samples[s]->pop()]
+                   << '\t' << (samples[s]->sex() == SexInfo::Male ? 'M' : 'F')
+                   << '\t' << het << '\t' << called << '\t';
+
+                if (called > 0){
+                    fh << (double)het / (double)called;
+                }
+                else {
+                    fh << "NA";
+                }
+                fh << '\n';
+                nrows++;
+            }
+        }
+    }
+
+    fh.close();
+
+    cerr << "Wrote per sample Ho for " << ngenes << " MitoCarta genes (" << nrows << " rows) to " << filename << '\n';
+
+    return 0;
+}
+
+int
+write_pop_means(const string &filename, vector<Gene*> &all_genes){
+
+    //
+    // background Ho of each population
+    // mean_gene_Ho is the mean over eligible genes of the gene's Ho (itself
+    // the mean of per sample Ho), so it is on the same scale as the boxes.
+    // pooled_Ho is all het calls / all called genotypes. Done over all
+    // eligible protein-coding genes (genome) & eligible MitoCarta genes (mitocarta)
+    //
+
+    ofstream fh(filename);
+    if (!fh.is_open()){
+        cerr << "Error: Unable to write " << filename << '\n';
+        exit(1);
+    }
+    const string pop_labels[3] = {"Bear_Paw", "Paulina", "Barabara"};
+    const string     scopes[2] = {"genome", "mitocarta"};
+
+    fh << setprecision(6);
+    fh << "#Type\tscope\tpop\tmean_gene_Ho\tpooled_Ho\tn_genes\n";
+
+    
+
+    for (uint gt = 0; gt < GeneSiteType::NGTypes; gt++){
+        for (uint sc = 0; sc < 2; sc++){
+
+            double sum_ho[Pop::NPops] = {0.0};
+            double het[Pop::NPops]    = {0.0};
+            double called[Pop::NPops] = {0.0};
+            uint   n = 0;
+
+            for (uint i = 0; i < all_genes.size(); i++){
+                Gene         *gene = all_genes[i];
+                const GeneStat &st = gene->stat[gt];
+                if (!st.eligible || (sc == 1 && !gene->is_mitocarta())){
+                    continue;
+                }
+                n++;
+                for (uint p = 0; p < Pop::NPops; p++){
+                    sum_ho[p] += st.ho[p];
+                    het[p]    += st.pop_het[p];
+                    called[p] += st.pop_called[p];
+                }
+            }
+
+            for (uint p = 0; p < Pop::NPops; p++){
+                fh << TYPE_LABELS[gt] << '\t' << scopes[sc] << '\t' << pop_labels[p] << '\t';
+                if (n == 0){
+                    fh << "NA\tNA\t0\n";
+                    continue;
+                }
+                fh << sum_ho[p] / n << '\t' << (called[p] > 0 ? het[p] / called[p] : 0.0) << '\t' << n << '\n';
+            }
+        }
+    }
+
+    fh.close();
+
+    return 0;
+}
+
+int
 clean_up(vector<Sample*> &samples, unordered_map<string, Chrom> &genome){
     // helper func() to free the mem to the pointers
 
@@ -2343,6 +2466,8 @@ int main(int argc, char *argv[]){
     pathway_stats(pathways, all_genes, samples, rows, min_genes, ndraws, seed);
     write_rows(prefix + ".pathways.tsv", rows, pathways);
     write_gene_hits(prefix + ".gene_hits.tsv", all_genes);
+    write_sample_ho(prefix + ".sample_ho.tsv", all_genes, samples);
+    write_pop_means(prefix + ".pop_means.tsv", all_genes);
 
     // clean up
     clean_up(samples, genome);
