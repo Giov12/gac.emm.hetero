@@ -20,6 +20,7 @@ using std::ofstream;
 using std::vector;
 using std::cerr;
 using std::cout;
+using std::find;
 using std::stoi;
 using std::stoul;
 using std::sort;
@@ -1318,7 +1319,7 @@ parse_vcf(const string &vcf, vector<Sample *> &samples, const unordered_map<stri
                     for (uint i = 9; i < ncol; i++){
                         auto itr = sample_index.find(parts[i]);
                         if (itr == sample_index.end()){
-                            cerr << "Warning: VCF sample " << parts[i] << " is not int he popmap. Ignorning..\n";
+                            cerr << "Warning: VCF sample " << parts[i] << " is not in the popmap. Ignorning..\n";
                             unmapped++;
                             continue;
                         }
@@ -1831,7 +1832,6 @@ draw_matched(const vector<Gene*> &genes, uint gt, const vector<vector<Gene*>> &p
     //
 
     draw.clear();
-    unordered_set<Gene*> used;
 
     for (uint i = 0; i < genes.size(); i++){
         uint b = genes[i]->stat[gt].bin; // bin must have at least 5 genes
@@ -1841,11 +1841,10 @@ draw_matched(const vector<Gene*> &genes, uint gt, const vector<vector<Gene*>> &p
         Gene *gene = pool[pick(rng)];
         uint tries = 0;
         // try to get 50 un-used genes
-        while (used.count(gene) > 0 && tries < 50){
+        while (find(draw.begin(), draw.end(), gene) != draw.end() && tries < 50){
             gene = pool[pick(rng)];
             tries++;
         }
-        used.insert(gene);
         draw.push_back(gene);
 
     }
@@ -2048,6 +2047,225 @@ pathway_stats(vector<Pathway> &pathways, vector<Gene*> &all_genes, const vector<
     return 0;
 }
 
+int
+eligible_pathway_genes(const Pathway &pw, const uint gt, vector<Gene*> &genes){
+    
+    //
+    // create a set of eligible genes extracted from this pathway
+    //
+    genes.clear();
+    
+    // most pathways are pretty short, so a vector should be faster on average
+    for (uint i = 0; i < pw.genes.size(); i++){
+        Gene *gene = pw.genes[i];
+        if (gene->stat[gt].eligible && find(genes.begin(), genes.end(), gene) == genes.end()){
+            genes.push_back(gene);
+        }
+    }
+
+    return genes.size();
+}
+
+int
+sample_pooled(const vector<Gene*> &genes, const uint gt, const uint nsamples, vector<double> &het, vector<double> &called){
+
+    //
+    // concatenate these set of genes
+    // Per sample sum of het calls & called genotypes
+    //
+
+    het.assign(nsamples, 0.0);
+    called.assign(nsamples, 0.0);
+
+    for (uint i = 0; i < genes.size(); i++){
+        for (uint s = 0; s < nsamples; s++){
+            het[s]    += genes[i]->het[s * GeneSiteType::NGTypes + gt];
+            called[s] += genes[i]->called[s * GeneSiteType::NGTypes + gt];
+        }
+    }
+
+    return 0;
+}
+
+int
+sample_background(const vector<Gene*> &all_genes, const uint gt, const uint nsamples, const bool mito_only, vector<double> &ho){
+
+    //
+    // per sample pooled Ho over every eligible gene (genome-wide) or every mitocarta gene
+    //
+
+    vector<Gene*> genes;
+    for (uint i = 0; i < all_genes.size(); i++){
+        Gene *gene = all_genes[i];
+        if (gene->stat[gt].eligible && (!mito_only || gene->is_mitocarta())){
+            genes.push_back(gene);
+        }
+    }
+
+    vector<double> het, called;
+    sample_pooled(genes, gt, nsamples, het, called);
+
+    ho.assign(nsamples, -1.0); // -1 == no called sites
+    for (uint s = 0; s < nsamples; s++){
+        if (called[s] > 0){
+            ho[s] = het[s] / called[s];
+        }
+    }
+
+    return 0;
+}
+
+int
+write_pathway_sample(const string &path, vector<Pathway> &pathways, vector<Gene*> &all_genes,
+                   const vector<Sample*> &samples, uint min_genes, const int num_sets, ulong seed){
+    //
+    // helper function to write stats regarding concatenated pathways.
+    // For every tested pathway & sample, the het calls
+    // & called genotypes summed over the pathway's eligible genes, 
+    // genome-wide & MitoCarta-wide pooled Ho, & a per sample matched null.
+    //
+
+    if (num_sets == -1){
+        return 1; // nothing to do
+    }
+
+    const uint nsamples = samples.size();
+    mt19937_64 rng(seed + 1); // add one to make this distribution different from the main analysis
+
+    ofstream fh(path);
+    if (!fh.is_open()){
+        cerr << "Error: Unable to write " << path << '\n';
+        exit(1);
+    }
+    fh << setprecision(6);
+
+    fh << "#Type\tlevel\tpathway\thierarchy\tn_eligible\tsample\tpop\tsex\thet\tcalled\tHo"
+       << "\tgenome_Ho\tmito_Ho\tHo_rel_genome\tHo_rel_mito\tnull_mean_Ho\tHo_rel_null\tp_sample_null\n";
+
+    ulong nrows = 0;
+
+    for (uint gt = 0; gt < GeneSiteType::NGTypes; gt++){
+
+        vector<double> genome_ho, mito_ho;
+        sample_background(all_genes, gt, nsamples, false, genome_ho);
+        sample_background(all_genes, gt, nsamples, true, mito_ho);
+
+        // create the non-Mitocarta null pools
+        vector<vector<Gene*>> bins(NBINS);
+        vector<Gene*> pool;
+
+        for (uint i = 0; i < all_genes.size(); i++){
+            Gene *gene = all_genes[i];
+            if (gene->stat[gt].eligible && !gene->is_mitocarta()){
+                bins[gene->stat[gt].bin].push_back(gene);
+                pool.push_back(gene);
+            }
+        }
+
+        uint ntested = 0;
+        for (uint w = 0; w < pathways.size(); w++){
+            const Pathway &pw = pathways[w];
+
+            vector<Gene*> genes;
+            eligible_pathway_genes(pw, gt, genes);
+
+            if (genes.size() < min_genes || pool.size() < genes.size()){
+                continue;
+            }
+            ntested++;
+
+            vector<double> het, called;
+            sample_pooled(genes, gt, nsamples, het, called);
+
+            //
+            // per sample nulls
+            //
+            vector<double> null_sum(nsamples, 0.0);
+            vector<uint>   null_n(nsamples, 0), null_ge(nsamples, 0);
+            vector<double> dhet, dcalled;
+            vector<Gene*>  draw;
+
+            for (uint n = 0; n < num_sets; n++){
+                draw_matched(genes, gt, bins, pool, rng, draw);
+                sample_pooled(draw, gt, nsamples, dhet, dcalled);
+
+                for (uint s = 0; s < nsamples; s++){
+                    if (called[s] == 0 || dcalled[s] == 0){
+                        continue;
+                    }
+                    double e     = dhet[s] / dcalled[s];
+                    null_sum[s] += e;
+                    null_ge[s]  += e >= het[s] / called[s] ? 1 : 0;
+                    null_n[s]++;
+
+                }
+            } // end of n
+
+            const string pop_labels[3] = {"Bear_Paw", "Paulina", "Barabara"};
+
+            for (uint s = 0; s < nsamples; s++){
+                fh << TYPE_LABELS[gt]      << '\t' << pw.level       << '\t' << pw.name << '\t' << pw.hierarchy
+                   << '\t' << genes.size() << '\t' << samples[s]->id << '\t' << pop_labels[samples[s]->pop()]
+                   << '\t' << (samples[s]->sex() == SexInfo::Male ? 'M' : 'F')
+                   << '\t' << (ulong)het[s] << '\t' << (ulong)called[s];
+
+                if (called[s] == 0){
+                    fh << "\tNA\tNA\tNA\tNA\tNA\tNA\tNA\tNA\n";
+                    nrows++;
+                    continue;
+                }
+
+                double ho = het[s] / called[s];
+                fh << '\t' << ho;
+
+                if (genome_ho[s] >= 0){
+                    fh << '\t' << genome_ho[s]; 
+                }
+                else{
+                    fh << "\tNA"; 
+                }
+                if (mito_ho[s] >= 0){
+                    fh << '\t' << mito_ho[s];
+                }
+                else {
+                    fh << "\tNA"; 
+                }
+                if (genome_ho[s] > 0){
+                    fh << '\t' << ho / genome_ho[s]; 
+                }
+                else{
+                    fh << "\tNA";
+                }
+                if (mito_ho[s] > 0){
+                    fh << '\t' << ho / mito_ho[s];
+                }
+                else {
+                    fh << "\tNA";
+                }
+
+                if (null_n[s] == 0){
+                    fh << "\tNA\tNA\tNA\n";
+                }
+                else {
+                    double nm = null_sum[s] / null_n[s];
+                    fh << '\t' << nm;
+                    if (nm > 0){ fh << '\t' << ho / nm; } else { fh << "\tNA"; }
+                    fh << '\t' << (null_ge[s] + 1.0) / (null_n[s] + 1.0) << '\n';
+                }
+                nrows++;
+            }
+        } // end of w
+
+        cerr << TYPE_LABELS[gt] << ": per sample Ho for " << ntested << " concatenated pathways, "
+             << num_sets << " matched random gene sets each\n";
+    } // end of gt
+
+    fh.close();
+
+    cerr << "Wrote " << nrows << " per fish pathway rows to " << path << '\n';
+
+    return 0;
+}
 int
 write_rows(const string &outname, vector<Row> &rows, vector<Pathway> &pathways){
     //
@@ -2344,6 +2562,8 @@ help(){
          << "  -g  min eligible genes for a pathway to be tested [default: 10]\n"
          << "  -n  random gene sets drawn for each p-value calculation (genome-wide & mitocarta-wide) [default: 10000]\n"
          << "  -x  random seed [default: 1234]\n"
+         << "  -f  also write per sample Ho of the concatenated pathways, with this many\n"
+         << "      random gene sets per pathway for the per sample null (0 = no null) [default: off]\n"
          << "  -h  this message\n"
          << "\n"
          << "Outputs:\n"
@@ -2359,6 +2579,7 @@ int main(int argc, char *argv[]){
     uint   min_sites[GeneSiteType::NGTypes] = {100, 500};
     uint   min_genes = 10, ndraws = 10000;
     ulong  seed      = 1234;
+    int    num_sets  = -1; // number of random non-mitocarta gene sets to compute a sample's null Ho
     
     // expect at least a 5 arguments
     if (argc < 11){
@@ -2408,6 +2629,9 @@ int main(int argc, char *argv[]){
         else if (arg == "-x"){
             seed = std::stoul(argv[++i]);
         }
+        else if (arg == "-f"){
+            num_sets = stoi(argv[++i]);
+        }
         else {
             cerr << "Error: unknown option " << arg << '\n';
             help();
@@ -2420,6 +2644,10 @@ int main(int argc, char *argv[]){
     }
     if (ndraws == 0 || min_genes < 2){
         cerr << "Error: -n must be above 0 & -g at least 2\n";
+        exit(EXIT_FAILURE);
+    }
+    if (num_sets < -1){
+        cerr << "Error: -f must be greater or equal to 0\n";
         exit(EXIT_FAILURE);
     }
 
@@ -2468,6 +2696,7 @@ int main(int argc, char *argv[]){
     write_gene_hits(prefix + ".gene_hits.tsv", all_genes);
     write_sample_ho(prefix + ".sample_ho.tsv", all_genes, samples);
     write_pop_means(prefix + ".pop_means.tsv", all_genes);
+    write_pathway_sample(prefix + ".pathway_sample.tsv", pathways, all_genes, samples, min_genes, num_sets, seed);
 
     // clean up
     clean_up(samples, genome);
