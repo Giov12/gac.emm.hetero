@@ -69,15 +69,16 @@ class GENE:
 
 class OrthoGroup:
 
-    __slots__ = ("id", "queue", "totCnt", "curCnt", "outpath", "mems")
+    __slots__ = ("id", "queue", "totCnt", "curCnt", "outpath", "mems", "_started")
 
     def __init__(self, groupID: str, queue_) -> None:
-        self.id      = groupID
-        self.queue   = queue_ # reference to completed
-        self.totCnt  = 0      # total count
-        self.curCnt  = 0      # current count
-        self.outpath = ''
-        self.mems    = defaultdict(list) # org -> elements
+        self.id       = groupID
+        self.queue    = queue_ # reference to completed
+        self.totCnt   = 0      # total count
+        self.curCnt   = 0      # current count
+        self.outpath  = ''
+        self.mems     = defaultdict(list) # org -> elements
+        self._started = False
 
     def increment(self) -> None:
         self.totCnt += 1
@@ -92,7 +93,7 @@ class OrthoGroup:
     def write(self, org: str, gene: GENE) -> None:
         grpId = self.id
         tmp   = f"{self.outpath}/Tmp{grpId}.fa"
-        op    = 'w' if self.curCnt == 1 else 'a'
+        op    = 'w' if self._started == False else 'a'
         fh    = open(tmp, op)
         for rec in gene.records:
             header = rec.header + f" ({org}, {gene.id})\n"
@@ -102,6 +103,7 @@ class OrthoGroup:
         
         fh.close()
         gene.records.clear()
+        self._started = True
 
         # that was the last gene to add
         if (self.totCnt == self.curCnt):
@@ -507,7 +509,11 @@ def get_org_sequence_ids(org: Org) -> int:
             continue
 
         fields = line.split('\t')
-        feat   = fields[2].lower()
+        
+        if (len(fields) < 9):
+            continue
+        
+        feat = fields[2].lower()
 
         if (feat == "gene"):
             gene_id = get_gene_id(fields[8])
@@ -607,7 +613,12 @@ def get_org_sequences(org: Org) -> int:
         lineNum += 1
         if (len(line) == 0 or line[0] == '#' or line[0] == '\n'):
             continue
+        
         line = line.strip()
+
+        if (len(line) == 0):
+            continue
+
         if (line[0] == '>'):
             if (curRec == ''):
                 seqID = get_seq_id(line)
@@ -749,7 +760,7 @@ def set_writer() -> int:
             genes = ogroup.mems[mem]
             for gene in genes:
                 for rec in gene.records:
-                    header = rec.header + f" ({mem})\n"
+                    header = rec.header + f" ({mem}, {gene.id})\n"
                     seq    = textwrap.fill(rec.seq, width=60) + '\n'
                     fh.write(header)
                     fh.write(seq)
