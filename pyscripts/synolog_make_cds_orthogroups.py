@@ -16,24 +16,25 @@ from   typing import TextIO
 from   collections import defaultdict
 from   concurrent.futures import ThreadPoolExecutor, as_completed
 
+#
 # globals
+#
 path_tsv    = ''
-sppCache    = ''
 outPath     = ''
 ortho_tsv   = ''
 numThreads  = 1
 completed   = queue.Queue()
 totalCount  = 0
 curCount    = 0
-path_map    = {} # org -> path to cds file
-singleCopy  = False
+orthogroups = list()
+orgs        = list() # list of Org classes
+path_map    = dict() # org -> path to cds file
 Writer      = None
 lock        = None
 
-#############################################################################################################################
-#                                                      Classes                                                              #
-#############################################################################################################################
-
+#
+# classes
+#
 class Seq:
     __slots__ = ("header", "seq")
     def __init__(self, header: str, seq: str) -> None:
@@ -143,7 +144,7 @@ class OrthoGroup:
      
 class Org:
 
-    __slots__ = ("id", "genes", "transcripts", "_left", "_pairs")
+    __slots__ = ("id", "genes", "transcripts", "_left")
 
     def __init__(self, id_ : str) -> None:
         self.id          = id_
@@ -213,13 +214,12 @@ class Org:
                 gene.submit(self.id, 0)
 
 def set_arguments(args) -> int:
-    """helper function to check the required parameters shared across operations"""
+    """helper function to check the required parameters"""
 
-    global path_tsv, sppCache, outPath, singleCopy, \
-           numThreads, lock, ortho_tsv
+    global path_tsv, outPath, numThreads, lock, ortho_tsv
 
     #
-    # path check
+    # path tsv check
     #
     if (args.path_tsv == ''):
         msg = "--path_tsv is required"
@@ -228,18 +228,6 @@ def set_arguments(args) -> int:
         msg = f"Could not locate file {args.path_tsv}/"
         sys.exit(msg)
 
-    #
-    # cache check
-    #
-    if (args.cache == ''):
-        msg = "--cache is required"
-        sys.exit(msg)
-    elif (os.path.isdir(args.cache) == False):
-        msg = f"Could not locate path {args.cache}/"
-        sys.exit(msg)
-    elif (args.cache[-1] == '/'):
-        args.cache = args.cache[:-1]
-    
     #
     # outdir check
     #
@@ -252,12 +240,16 @@ def set_arguments(args) -> int:
         args.out_path = args.out_path[:-1]
 
     #
-    # orthogroups file check
+    # orthologs check
     #
-    if (args.orthogroups != '' or os.path.isfile(args.orthogroups) == False):
-        msg = f"Could not locate file {args.orthogroups}/"
+    if (args.orthologs == ''):
+        msg = "--orthologs is required"
         sys.exit(msg)
-  
+    elif (os.path.isfile(args.orthologs) == False):
+        msg = f"Could not locate file {args.orthologs}/"
+        sys.exit(msg)
+
+
     if (type(args.threads) != int):
         msg = "--threads requires an integer as an argument"
         sys.exit(msg)
@@ -270,9 +262,8 @@ def set_arguments(args) -> int:
 
     # set the global variables
     path_tsv   = args.path_tsv
-    sppCache   = args.cache
     outPath    = args.out_path
-    ortho_tsv = args.orthogroups
+    ortho_tsv  = args.orthologs
     numThreads = args.threads
 
     if (numThreads > 1):
@@ -289,19 +280,15 @@ def parse_command_line() -> int:
     #
     # help messages to shorten argument lines
     #
-    phelp = "path to directory containing the results generated from synolog [required]"
-    chelp = "path to species cache containing the species used in synolog analysis [required]"
+    phelp = "path to the a two column tsv mapping org_id to braker3 output [required]"
+    ihelp = "path to orthologs.tsv file created by Synolog [required]"
     ohelp = "path to the output directory [default: ./]"
-    lhelp = "path to a file containing a list of orthogroup IDs to generate a fasta file for"
     thelp = "number of threads [default: 1]"
-    shelp = "if set, return all single copy orthogroups from orthogroups.tsv"
 
-    parser.add_argument("--path",        help=phelp, type=str, default='')
-    parser.add_argument("--cache",       help=chelp, type=str, default='')
-    parser.add_argument("--out-path",    help=ohelp, type=str, default='')
-    parser.add_argument("--orthogroups", help=lhelp, type=str, default='')
-    parser.add_argument("--threads",     help=thelp, type=int, default=1)
-    parser.add_argument("--single-copy", help=shelp, action="store_true")
+    parser.add_argument("--path_tsv",  help=phelp, type=str, default='')
+    parser.add_argument("--orthologs", help=ihelp, type=str, default='')
+    parser.add_argument("--out-path",  help=ohelp, type=str, default='')
+    parser.add_argument("--threads",   help=thelp, type=int, default=1)
 
     args = parser.parse_args()
 
@@ -324,15 +311,10 @@ def open_file(infile: str) -> TextIO:
 def get_orthogenes() -> int:
     """helper function to create each Org and populate it with the target GEs"""
 
-    global orgs, groupIDs, path, allOGroups, orthogroups, completed, \
-           numThreads, outPath, singleCopy
+    global path_map, ortho_tsv, completed, \
+           numThreads, outPath, orgs
 
-    orthoFile = f"{path}/orthologs.tsv"
-    if (os.path.isfile(orthoFile) == False):
-        msg = f"Could not locate orthologs.tsv in {path}/"
-        sys.exit(msg)
-
-    fh      = open(orthoFile, 'r')
+    fh      = open_file(ortho_tsv)
     lineNum = 0
     NColmns = [10, 12]
     count   = 0
@@ -371,13 +353,10 @@ def get_orthogenes() -> int:
             sys.exit(msg) 
     
         groupID = fields[0]
-
-        if (allOGroups == False and groupID not in groupIDs):
-            continue
         org     = fields[4]
+        if (org not in path_map):
+            continue
         gene_id = fields[5]
-        added   = False
-        retro   = False
         count  += 1
 
         if (groupID != prev):
@@ -391,17 +370,7 @@ def get_orthogenes() -> int:
 
         for i in range(len(orgs)):
             if (orgs[i].id == org):
-                if (singleCopy and Ncol == 12 and fields[7] == 'R'):
-                    retro = True
-                    break # exclude retro copies
                 orgs[i].add_gene(gene_id, ogroup)
-                added = True
-                break
-        if (retro):
-            continue
-        if (added == False):
-            orgs.append(Org(org))
-            orgs[-1].add_gene(gene_id, ogroup)
 
         #
         # internal counter to let know when all genes
@@ -429,11 +398,11 @@ def get_orthogenes() -> int:
 def parse_path_tsv() -> int:
     """populate the map from org -> fasta"""
 
-    global path_tsv, path_map
+    global path_tsv, path_map, orgs
 
     #
     # expected format
-    # org.id -> fasta
+    # org.id -> braker3 path
     #
     fh = open_file(path_tsv)
 
@@ -442,49 +411,17 @@ def parse_path_tsv() -> int:
             continue
         fields = line.split('\t')
         assert len(fields) == 2, f"Error: Expected only 2 columns in --path_file.\nOffending line: {line}"
-        fasta  = fields[1].strip()
-        assert os.path.isfile(fasta), f"Error: Could not locate {fasta} from path file"
-        path_map[fields[0]] = fasta
+        bpath  = fields[1].strip()
+        assert os.path.isfile(f"{bpath}/braker.codingseq"), f"Error: Could not locate {bpath}/braker.codingseq from path file"
+        assert os.path.isfile(f"{bpath}/braker.gtf"), f"Error: Could not locate {bpath}/braker.gtf from path file"
+        path_map[fields[0]] = bpath
+        orgs.append(Org(fields[0]))
 
     fh.close()
 
     assert len(path_map) > 0, f"Error: Did not find any mappings in path file" 
 
     return 0
-def get_annotation(org: str) -> str:
-    """grab the annotation file for this org"""
-
-    global sppCache
-
-    gidir  = f"{sppCache}/genome_integrations"
-    target = org.split('.')
-
-    if (os.path.isdir(gidir) == False):
-        msg = f"genome_integrations directory not found in {sppCache}/\n" + \
-               "Was this removed?"
-        sys.exit(msg)
-
-    # construct orgID.IntegrationID
-    target = target[0] + '.' + target[2]
-
-    anns = glob(f"{gidir}/{target}/*.g*.gz", recursive=True)
-
-    if (len(anns) == 0):
-        msg = f"Unable to find an annotation file for {org} in {sppCache}/"
-        sys.exit(msg)
-
-    ann = ''
-    for an_ in anns:
-        annFile = os.path.basename(an_)
-        if (annFile.startswith(target)):
-            ann = an_
-            break
-
-    if (ann == ''):
-        msg = f"Unable to find an anotation file matching species id {org} in {sppCache}"
-        sys.exit(msg)
-
-    return ann
 
 def get_gene_id(attrb: str) -> str:
     """return the gene_id for this record"""
@@ -556,7 +493,7 @@ def get_org_sequence_ids(org: Org) -> int:
     global lock
 
     # get the org's annotation
-    ann = get_annotation(org.id)
+    ann = f"{path_map[org.id]}/braker.gtf"
 
     # now to loop through and parse the annotation
     fh      = open_file(ann)
@@ -566,7 +503,7 @@ def get_org_sequence_ids(org: Org) -> int:
 
     for line in fh:
         lineNum += 1
-        if (len(line) == '' or line[0] == '#'):
+        if (len(line) == 0 or line[0] == '#' or line == '\n'):
             continue
 
         fields = line.split('\t')
@@ -653,7 +590,7 @@ def get_org_sequences(org: Org) -> int:
     global curCount, totalCount, path_map
 
     # get the fasta files
-    fasta = path_map[org.id]
+    fasta = f"{path_map[org.id]}/braker.codingseq"
 
     # parse and process:
     fh      = open_file(fasta)
@@ -668,7 +605,7 @@ def get_org_sequences(org: Org) -> int:
             break
 
         lineNum += 1
-        if (len(line) == 0 or line[0] == '#'):
+        if (len(line) == 0 or line[0] == '#' or line[0] == '\n'):
             continue
         line = line.strip()
         if (line[0] == '>'):
@@ -829,8 +766,8 @@ def main() -> int:
     # retrieve the arguments
     parse_command_line()
 
-    # retrieve the orthogroup ids if provided
-    get_orthogroups()
+    # populate the org to fasta mapping
+    parse_path_tsv()
 
     # get the target gene ids
     get_orthogenes()
