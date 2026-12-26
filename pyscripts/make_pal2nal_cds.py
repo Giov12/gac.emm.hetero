@@ -58,7 +58,7 @@ def get_arguments() -> int:
     ahelp = "Output amino acid fasta [default: <input>.pep.fa]"
     chelp = "Output CDS fasta [default: <input>.cds.fa]"
 
-    parser.add_argument("-f", "--fastas",  help=fhelp, required=True, type=str)
+    parser.add_argument("-f", "--fasta",   help=fhelp, required=True, type=str)
     parser.add_argument("-a", "--out-aa",  help=ahelp, type=str, default='')
     parser.add_argument("-c", "--out-cds", help=chelp, type=str, default='')
 
@@ -84,7 +84,7 @@ def get_arguments() -> int:
         if (outAA == ''):
             outAA = f"{bname}.pep.fa"
         if (outCDS == ''):
-            f"{bname}.cds.fa"
+            outCDS = f"{bname}.cds.fa"
 
     return 0
 
@@ -114,7 +114,6 @@ def load_records() -> int:
     # parse and process:
     fh      = open_file(fasta)
     lineNum = 0
-    curRec  = ''
     curHdr  = '' # preserve the header
     curSeq  = list()
 
@@ -139,7 +138,7 @@ def load_records() -> int:
                 curSeq.clear()
                 seq   = ''
                 curHdr = get_seq_id(line)
-        elif (curRec != ''):
+        elif (curHdr != ''):
             curSeq.append(line)
 
     fh.close()
@@ -236,6 +235,8 @@ def process_records() -> int:
         passed.append((rec.header, aa, cds))
  
     if (len(passed) == 0):
+        for name, reason in skipped:
+            print(f"  skipped {name}: {reason}", file=sys.stderr)
         sys.exit(f"Error: No usable records in {os.path.basename(fasta)}")
 
     return 0
