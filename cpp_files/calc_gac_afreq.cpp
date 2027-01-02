@@ -249,12 +249,7 @@ public:
         //
 
         // handles empty
-        if (this->cds.empty()){
-            return;
-        }
-        else if (this->cds.size() == 1){
-            // no need to loop
-            this->_cds_bases = this->cds[0].end - this->cds[0].start + 1;
+        if (this->cds.size() < 2){
             return;
         }
 
@@ -1315,7 +1310,7 @@ grid_level(double value, const double thresh[NGRID]){
 int
 write_candidate_header(ofstream &fh){
 
-    fh << "chrom\tpos\tref\talt";
+    fh << "#chrom\tpos\tref\talt";
     
     for (uint i = 0; i < Group::NGroups; i++){
         fh << "\taf_" << GROUP_LABELS[i];
@@ -1328,7 +1323,6 @@ write_candidate_header(ofstream &fh){
     fh << "\td_pop\td_mito\talt_mitotype\tsite_rank\tregion\tgene_ids\tsymbols\tmitocarta\n";
     return 0;
 }
-
 
 int
 parse_vcf(const string &vcf, vector<Sample *> &samples, const unordered_map<string,uint> &sample_index,
@@ -1752,6 +1746,267 @@ parse_vcf(const string &vcf, vector<Sample *> &samples, const unordered_map<stri
     return 0;
 }
 
+int
+gene_scores(const vector<string> &chrom_order, unordered_map<string, Chrom> &genome,
+            const Labelings &labs, const ScanParams &par, vector<Gene*> &all_genes){
+
+    //
+    // per gene mean signed d_mito & its rank among the labelings
+    //
+
+    const uint nlab = labs.tnp.size();
+
+    for (uint c = 0; c < chrom_order.size(); c++){
+        vector<Gene*> &genes = genome[chrom_order[c]].genes;
+        for (uint i = 0; i < genes.size(); i++){
+            Gene *gene = genes[i];
+            all_genes.push_back(gene);
+
+            for (uint gt = 0; gt < GeneSiteType::NGTypes; gt++){
+                GeneStat &st = gene->stat[gt];
+                if (gene->nsites[gt] < par.min_sites){
+                    continue;
+                }
+                st.eligible = true;
+                st.score    = gene->mean(gt, labs.real, nlab);
+
+                uint nge = 0, nle = 0;
+                for (uint l = 0; l < nlab; l++){
+                    double v = gene->mean(gt, l, nlab);
+                    nge += v + epsilon >= st.score ? 1 : 0;
+                    nle += v - epsilon <= st.score ? 1 : 0;
+                }
+                st.p_tnp = (double)nge / nlab;
+                st.p_ena = (double)nle / nlab;
+            }
+        }
+    }
+
+    for (uint gt = 0; gt < GeneSiteType::NGTypes; gt++){
+        uint n = 0, nm = 0;
+        for (uint i = 0; i < all_genes.size(); i++){
+            if (all_genes[i]->stat[gt].eligible){
+                n++;
+                nm += all_genes[i]->is_mitocarta() ? 1 : 0;
+            }
+        }
+        cerr << TYPE_LABELS[gt]  << ": " << n << " genes with >= " << par.min_sites
+             << " sites (" << nm << " MitoCarta)\n";
+    }
+
+    return 0;
+}
+
+int
+write_genes(const string &path, const vector<Gene*> &all_genes){
+
+    ofstream fh(path);
+    if (!fh.is_open()){
+        cerr << "Error: could not write " << path << '\n';
+        exit(EXIT_FAILURE);
+    }
+    fh << "#gene_id\tsymbol\tchrom\tstart\tend\tmitocarta\tregion\tn_sites\tmean_signed_d_mito\tp_TNP\tp_ENA\n";
+
+    for (uint i = 0; i < all_genes.size(); i++){
+        Gene *gene = all_genes[i];
+        for (uint gt = 0; gt < GeneSiteType::NGTypes; gt++){
+            const GeneStat &st = gene->stat[gt];
+            if (!st.eligible){
+                continue;
+            }
+            fh << gene->id    << '\t' << (gene->symbol.empty() ? "." : gene->symbol) << '\t'
+               << gene->chrom << '\t' << gene->start    << '\t' << gene->end         << '\t'
+               << (gene->is_mitocarta() ? "yes" : "no") << '\t' << TYPE_LABELS[gt]   << '\t'
+               << gene->nsites[gt] << '\t' << std::fixed      << setprecision(5) 
+               << st.score         << '\t' << setprecision(4) << st.p_tnp            << '\t' 
+               << st.p_ena         << '\n';
+        }
+    }
+    fh.close();
+
+    return 0;
+}
+
+int
+write_grid(const string &path, const vector<ulong> &grid_hist, const Labelings &labs){
+
+    //
+    // cumulative counts: sites with |d_pop| >= a & |d_mito| >= b, agreeing or not,
+    // for the real labels & the mean over every labeling
+    //
+
+    const uint nlab = labs.tnp.size();
+    const uint L    = NGRID + 1;
+
+    ofstream fh(path);
+    if (!fh.is_open()){
+        cerr << "Error: could not write " << path << '\n';
+        exit(EXIT_FAILURE);
+    }
+    //
+    // p_agree asks whether more sites agree than under shuffled labels, which also
+    // rises if the real TNP & ENA fish simply differ more (e.g. relatedness).
+    // agree_frac = agree / (agree + disagree) asks only about direction
+    //
+    fh << "#min_abs_d_pop\tmin_abs_d_mito\tagree\tdisagree\tnull_mean_agree\tnull_mean_disagree"
+       << "\tagree_over_null\tp_agree\tagree_frac\tnull_mean_agree_frac\tp_agree_frac\n";
+    fh << std::fixed;
+
+    for (uint a = 1; a <= NGRID; a++){
+        for (uint b = 1; b <= NGRID; b++){
+            vector<double> agree(nlab, 0.0), disagree(nlab, 0.0);
+            for (uint l = 0; l < nlab; l++){
+                for (uint i = a; i < L; i++){
+                    for (uint j = b; j < L; j++){
+                        disagree[l] += grid_hist[((l * L + i) * L + j) * 2 + 0];
+                        agree[l]    += grid_hist[((l * L + i) * L + j) * 2 + 1];
+                    }
+                }
+            }
+            double mean_a = 0.0, mean_d = 0.0, mean_f = 0.0;
+            vector<double> frac(nlab, 0.0);
+            uint   nge    = 0, nfge = 0, nf = 0;
+            for (uint l = 0; l < nlab; l++){
+                mean_a += agree[l] / nlab;
+                mean_d += disagree[l] / nlab;
+                nge    += agree[l] >= agree[labs.real] ? 1 : 0;
+                frac[l] = agree[l] + disagree[l] > 0 ? agree[l] / (agree[l] + disagree[l]) : -1.0;
+            }
+            // labelings with no site in this cell have no fraction
+            for (uint l = 0; l < nlab; l++){
+                if (frac[l] < 0){
+                    continue;
+                }
+                nf++;
+                mean_f += frac[l];
+                nfge   += frac[l] + epsilon >= frac[labs.real] ? 1 : 0;
+            }
+            mean_f = nf > 0 ? mean_f / nf : 0.0;
+            double ratio = mean_a > 0 ? agree[labs.real] / mean_a : 0.0;
+
+            fh << setprecision(2) << POP_THRESH[a - 1] << '\t' << MITO_THRESH[b - 1] << '\t'
+               << setprecision(0) << agree[labs.real] << '\t' << disagree[labs.real] << '\t'
+               << setprecision(1) << mean_a << '\t' << mean_d << '\t'
+               << setprecision(3) << ratio << '\t' << setprecision(4) << (double)nge / nlab << '\t';
+            if (frac[labs.real] < 0){
+                fh << "NA\tNA\tNA\n";
+            }
+            else {
+                fh << frac[labs.real] << '\t' << mean_f << '\t' << (double)nfge / nf << '\n';
+            }
+        }
+    }
+    fh.close();
+
+    return 0;
+}
+
+int
+write_sets(const string &path, vector<Pathway> &pathways, const vector<Gene*> &all_genes,
+           const Labelings &labs, const ScanParams &par){
+
+    //
+    // pathway mean of the gene scores minus the non-MitoCarta mean,
+    // real labels ranked among every labeling
+    //
+
+    const uint nlab = labs.tnp.size();
+
+    ofstream fh(path);
+    if (!fh.is_open()){
+        cerr << "Error: could not write " << path << '\n';
+        exit(EXIT_FAILURE);
+    }
+    fh << "#pathway\thierarchy\tlevel\tregion\tn_genes\tn_genes_positive\tset_mean\tgenome_mean"
+       << "\tdiff\tp_TNP\tp_ENA\n";
+    fh << std::fixed;
+
+    // add "All MitoCarta" as its own set
+    Pathway all_mito("All MitoCarta", "All MitoCarta", 0);
+    for (uint i = 0; i < all_genes.size(); i++){
+        if (all_genes[i]->is_mitocarta()){
+            all_mito.genes.push_back(all_genes[i]);
+        }
+    }
+    vector<Pathway*> sets;
+    sets.push_back(&all_mito);
+    for (uint p = 0; p < pathways.size(); p++){
+        sets.push_back(&pathways[p]);
+    }
+
+    uint tested = 0;
+    for (uint gt = 0; gt < GeneSiteType::NGTypes; gt++){
+
+        // non-MitoCarta baseline for every labeling
+        vector<double> genome(nlab, 0.0);
+        uint nbg = 0;
+        for (uint i = 0; i < all_genes.size(); i++){
+            Gene *gene = all_genes[i];
+            if (!gene->stat[gt].eligible || gene->is_mitocarta()){
+                continue;
+            }
+            nbg++;
+            for (uint l = 0; l < nlab; l++){
+                genome[l] += gene->mean(gt, l, nlab);
+            }
+        }
+        if (nbg == 0){
+            continue;
+        }
+        for (uint l = 0; l < nlab; l++){
+            genome[l] /= nbg;
+        }
+
+        for (uint s = 0; s < sets.size(); s++){
+            Pathway *pw = sets[s];
+            vector<Gene*> genes;
+            for (uint i = 0; i < pw->genes.size(); i++){
+                if (pw->genes[i]->stat[gt].eligible){
+                    genes.push_back(pw->genes[i]);
+                }
+            }
+            if (genes.size() < par.min_genes){
+                continue;
+            }
+            tested++;
+
+            vector<double> diff(nlab, 0.0);
+            uint npos = 0;
+            double set_real = 0.0;
+            for (uint l = 0; l < nlab; l++){
+                double m = 0.0;
+                for (uint i = 0; i < genes.size(); i++){
+                    m += genes[i]->mean(gt, l, nlab);
+                }
+                m      /= genes.size();
+                diff[l] = m - genome[l];
+                if (l == labs.real){
+                    set_real = m;
+                }
+            }
+            for (uint i = 0; i < genes.size(); i++){
+                npos += genes[i]->stat[gt].score > 0 ? 1 : 0;
+            }
+
+            uint   nge = 0, nle = 0;
+            double obs = diff[labs.real];
+            for (uint l = 0; l < nlab; l++){
+                nge += diff[l] + epsilon >= obs ? 1 : 0;
+                nle += diff[l] - epsilon <= obs ? 1 : 0;
+            }
+
+            fh << pw->name    << '\t'  << pw->hierarchy << '\t' << pw->level << '\t'     << TYPE_LABELS[gt] << '\t'
+               << genes.size() << '\t' << npos << '\t'  << setprecision(5)   << set_real << '\t'
+               << genome[labs.real]    << '\t' << obs   << '\t' << setprecision(4)
+               << (double)nge / nlab   << '\t' << (double)nle / nlab << '\n';
+        }
+    }
+    fh.close();
+
+    cerr << tested << " gene sets (CDS & gene body) with >= " << par.min_genes << " scored genes\n";
+
+    return 0;
+}
 
 int
 clean_up(vector<Sample*> &samples, unordered_map<string, Chrom> &genome){
