@@ -66,9 +66,6 @@ const double MITO_THRESH[NGRID] = {0.25, 0.50, 0.75, 1.00};
 const string TYPE_LABELS[2]  = {"cds", "gene_body"};
 const string GROUP_LABELS[4] = {"Barabara", "Paulina", "Bear_Paw_TNP", "Bear_Paw_ENA"};
 
-const string SEX_LABELS[3] = {"all", "M", "F"};
-
-
 enum mtType {
     ENA = 0,
     TNP = 1
@@ -527,7 +524,7 @@ parse_popmap(const string &pop_file, vector<Sample*> &samples, unordered_map<str
         exit(EXIT_FAILURE);
     }
 
-    string line, sample_id, pop, mt;
+    string line, sample_id, mt;
     vector<string> parts;
     uint other = 0;
     char sex;
@@ -551,8 +548,8 @@ parse_popmap(const string &pop_file, vector<Sample*> &samples, unordered_map<str
 
             exit(EXIT_FAILURE);
         }
-        sample_id = parts[0];
-        pop       = parts[1];
+        sample_id = strip(parts[0]);
+        mt        = strip(parts[1]);
         sex       = parts[2][0];
 
         if (sex != 'M' && sex != 'F'){
@@ -566,7 +563,7 @@ parse_popmap(const string &pop_file, vector<Sample*> &samples, unordered_map<str
             exit(EXIT_FAILURE);
         }
 
-        mtType  m = pop == "ENA" ? mtType::ENA : mtType::TNP;
+        mtType  m = mt  == "ENA" ? mtType::ENA : mtType::TNP;
         SexInfo s = sex == 'M' ? SexInfo::Male : SexInfo::Female;
         
         
@@ -638,7 +635,7 @@ n_choose_k(const uint n, const uint k, const uint first, vector<uint> &cur, vect
     //
     if (cur.size() == k){
         out.push_back(cur);
-        return;
+        return 0;
     }
     for (uint i = first; i < n; i++){
         cur.push_back(i);
@@ -919,38 +916,6 @@ parse_annotation(const string &ann, unordered_map<string, Chrom> &genome,
 }
 
 int
-load_target_genes(const string &genes_file, unordered_set<string> &targets){
-
-    //
-    // helper function to create a container holding the gene_ids of the Mitocarta orthologs
-    //
-
-    std::ifstream fh(genes_file);
-
-    if (!fh.is_open()) {
-        cerr << "Error: Could not open the file " << genes_file << '\n';
-        exit(1);
-    }
-
-    string line;
-    
-    while (getline(fh, line)) {
-        targets.insert(line);
-    }
-
-    fh.close();
-
-    if (targets.empty()){
-        cerr << "Error: No gene_ids were found in " << genes_file << '\n';
-        exit(EXIT_FAILURE);
-    }
-
-    cerr << "Loaded " << targets.size() << " target genes\n";
-
-    return 0;
-}
-
-int
 load_gene_symbols(const string &sym_file, unordered_map<string, string> &id_to_symbol,
                   unordered_map<string, vector<string>> &symbol_to_ids){
 
@@ -1006,7 +971,8 @@ load_gene_symbols(const string &sym_file, unordered_map<string, string> &id_to_s
 
 int
 load_pathways(const string &path_file, vector<Pathway> &pathways,
-              unordered_map<string, vector<string>> &symbol_to_ids){
+              unordered_map<string, vector<string>> &symbol_to_ids,
+              unordered_map<string, Gene*> &gene_map){
     //
     // load in the MitoPathways table & map each human symbol to the
     // stickleback gene_ids
@@ -1021,7 +987,6 @@ load_pathways(const string &path_file, vector<Pathway> &pathways,
 
     string line;
     vector<string> fields;
-    unordered_set<string> unmapped;
     bool header_seen = false;
     const string sep = " > "; // pathway hierarchy separator
 
@@ -1036,7 +1001,7 @@ load_pathways(const string &path_file, vector<Pathway> &pathways,
             header_seen = true;
             if (starts_with(line, "MitoPathway")){
                 continue;
-            } 
+            }
         }
 
         parse_tabular(line, fields);
@@ -1051,46 +1016,37 @@ load_pathways(const string &path_file, vector<Pathway> &pathways,
         string hierarchy = strip(fields[1]);
 
         // walk down the " > " separated heirarchy string
-        uint  level = 1;
-        size_t  idx = hierarchy.find(sep);
-        size_t last = 0;
-
+        uint   level = 1;
+        size_t idx   = hierarchy.find(sep);
         while (idx != string::npos){
             level++;
-            last = idx + sep.size();
-            idx  = hierarchy.find(sep, last);
-        }
-
-        // print a warning if this pathway is unexpectedly formatted
-        if (strip(hierarchy.substr(last)) != name){
-            cerr << "Warning: hierarchy does not end with the pathway name for " << name
-                 << " (" << hierarchy << ")\n";
+            idx = hierarchy.find(sep, idx + sep.size());
         }
 
         Pathway pw(name, hierarchy, level);
 
         // gene symbols are ", " delimited
-        const string &glist = strip(fields[2]);
+        const string glist = strip(fields[2]);
         size_t start = 0, N = glist.size();
         unordered_set<string> seen;
         string symbol;
 
         while (start <= N){
             size_t next = glist.find(',', start);
-            
-            if (next == string::npos){
-                symbol = strip(glist.substr(start));
-            }
-            else {
-                symbol = strip(glist.substr(start, next - start));
-            }
+            symbol = next == string::npos ? strip(glist.substr(start)) : strip(glist.substr(start, next - start));
 
             if (!symbol.empty() && seen.count(symbol) == 0){
                 seen.insert(symbol);
                 pw.nsymbols++;
                 auto itr = symbol_to_ids.find(symbol);
-                if (itr == symbol_to_ids.end()){
-                    unmapped.insert(symbol);
+                if (itr != symbol_to_ids.end()){
+                    for (uint j = 0; j < itr->second.size(); j++){
+                        auto gtr = gene_map.find(itr->second[j]);
+                        if (gtr != gene_map.end() && find(pw.genes.begin(), pw.genes.end(), gtr->second) == pw.genes.end()){
+                            pw.genes.push_back(gtr->second);
+                            gtr->second->pathways.push_back(pw.hierarchy);
+                        }
+                    }
                 }
             }
 
@@ -1098,7 +1054,7 @@ load_pathways(const string &path_file, vector<Pathway> &pathways,
                 break;
             }
             start = next + 1;
-        } // end of while
+        }
 
         pathways.push_back(pw);
     }
@@ -1110,20 +1066,7 @@ load_pathways(const string &path_file, vector<Pathway> &pathways,
         exit(EXIT_FAILURE);
     }
 
-    uint nlevel[16] = {0};
-    for (uint i = 0; i < pathways.size(); i++){
-        if (pathways[i].level < 16){
-            nlevel[pathways[i].level]++;
-        }
-    }
-
-    cerr << "Loaded " << pathways.size() << " pathways (";
-    for (uint l = 1; l < 16; l++){
-        if (nlevel[l] > 0){
-            cerr << " level " << l << ": " << nlevel[l];
-        }
-    }
-    cerr << " ); " << unmapped.size() << " human symbols have no stickleback ortholog in the gene list\n";
+    cerr << "Loaded " << pathways.size() << " pathways\n";
     
     return 0;
 }
@@ -1280,7 +1223,7 @@ parse_pos(const string &line, size_t start, size_t end, uint &pos){
 
     // either not set or does not fit in a nice 32-bit int
     if (val == 0 || val > 4294967295UL){
-        return 0;
+        return false;
     }
 
     pos = (uint)val;
@@ -2154,18 +2097,19 @@ int main(int argc, char *argv[]){
     load_gene_symbols(sym_file, id_to_symbol, symbol_to_ids);
 
     //
-    // load pathway info
-    //
-    vector<Pathway> pathways;
-    load_pathways(path_file, pathways, symbol_to_ids);
-
-    //
     // load all the gene objects
     //
     unordered_map<string, Chrom> genome;
     unordered_map<string, Gene*> gene_lookup;
     vector<string> chrom_order;
     parse_annotation(ann, genome, id_to_symbol, nlab, chrom_order, gene_lookup);
+
+    //
+    // load pathway info
+    //
+    vector<Pathway> pathways;
+    load_pathways(path_file, pathways, symbol_to_ids, gene_lookup);
+
     
     // parse the vcf file
     vector<ulong> grid_hist(nlab * (NGRID + 1) * (NGRID + 1) * 2, 0);
